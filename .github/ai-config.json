@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "include": [
+    "*.py",
+    "frontend/*.js",
+    "frontend/*.jsx",
+    "frontend/*.ts",
+    "frontend/*.tsx",
+    "frontend/*.css",
+    "adapters/adk/prompts/*.txt",
+    "Dockerfile",
+    "compose.yaml",
+    "pyproject.toml",
+    "agileforge-dev",
+    ".github/workflows/*.yml"
+  ],
+  "exclude": [
+    "*/node_modules/*",
+    "*/dist/*",
+    "tests/fixtures/*",
+    "*/migrations/versions/*_data_dump.py",
+    "artifacts/*",
+    ".venv/*"
+  ],
+  "context": [
+    "AGENTS.md",
+    "CONTEXT.md",
+    "docs/adr/"
+  ],
+  "comments": "trusted",
+  "ci": "ci.yml",
+  "rules": "Consider existing PR discussion and flag ADR conflicts. Verify accepted Specification version and hash, Project separation, persistence, and human approval requirements. Check Linux container and ARM64 behavior when relevant. Recommend focused uv tests, and before/after evidence for visible UI changes."
+}
