@@ -15,6 +15,7 @@ from services.planning_lineage import (
 from services.story_rank import story_rank_is_valid
 from workflow.contracts import (
     GRAPH_VERSION,
+    STORY_REPLACEMENT_DELIVERED,
     Blocker,
     FactReference,
     InputField,
@@ -516,7 +517,41 @@ def _current_backlog_items(
     )
 
 
-def _story_generate_rule(
+def _delivered_story_units(
+    snapshot: WorkflowFactSnapshot,
+) -> set[tuple[int | None, str | None]]:
+    """Find live rows that acceptance would replace in each exact Story chain."""
+    completed_sprints = {
+        sprint.sprint_id for sprint in snapshot.sprints if sprint.status == "completed"
+    }
+    delivered_artifacts = {
+        story.source_story_artifact_id
+        for story in snapshot.stories
+        if not story.is_superseded and completed_sprints.intersection(story.sprint_ids)
+    }
+    return {
+        (artifact.backlog_artifact_id, artifact.backlog_item_id)
+        for artifact in snapshot.planning_artifacts
+        if artifact.artifact_type == "story"
+        and artifact.status in {"accepted", "superseded"}
+        and artifact.artifact_id in delivered_artifacts
+    }
+
+
+def _story_delivery_lock_evaluation(
+    artifact: PlanningArtifactFact, *, instance_key: str
+) -> RuleEvaluation:
+    lock = STORY_REPLACEMENT_DELIVERED
+    return RuleEvaluation(
+        RuleCategory.BLOCKED,
+        lock.code.value,
+        instance_key=instance_key,
+        blockers=(Blocker(code=lock.code.value, message=lock.message),),
+        fact_references=(_artifact_reference(artifact),),
+    )
+
+
+def _story_generate_rule(  # noqa: C901
     snapshot: WorkflowFactSnapshot,
     _evaluated_at: datetime,
 ) -> tuple[RuleEvaluation, ...]:
@@ -532,6 +567,7 @@ def _story_generate_rule(
     backlog_items = _current_backlog_items(snapshot)
     if not backlog_items:
         return (RuleEvaluation(RuleCategory.INVALID, "BACKLOG_ITEMS_MISSING"),)
+    delivered_units = _delivered_story_units(snapshot)
     evaluations: list[RuleEvaluation] = []
     for backlog_item in backlog_items:
         backlog_item_id = backlog_item.backlog_item_id
@@ -557,7 +593,11 @@ def _story_generate_rule(
             continue
         latest = state.latest
         if latest is not None:
-            if not _artifact_matches_lineage(latest, lineage, roadmap=roadmap):
+            if (backlog_item.backlog_artifact_id, backlog_item_id) in delivered_units:
+                evaluations.append(
+                    _story_delivery_lock_evaluation(latest, instance_key=instance_key)
+                )
+            elif not _artifact_matches_lineage(latest, lineage, roadmap=roadmap):
                 replacement_successor = _roadmap_replacement_story_successor(
                     latest,
                     lineage,
@@ -625,6 +665,10 @@ def _story_review_rule(
 ) -> tuple[RuleEvaluation, ...]:
     roadmap, roadmap_conflict = _accepted_current_roadmap(snapshot)
     lineage = _accepted_backlog(snapshot)
+    delivered_units = _delivered_story_units(snapshot)
+    current_item_ids = {
+        item.backlog_item_id for item in _current_backlog_items(snapshot)
+    }
     evaluations: list[RuleEvaluation] = []
     backlog_item_ids = sorted(
         {
@@ -634,6 +678,7 @@ def _story_review_rule(
         }
     )
     for backlog_item_id in backlog_item_ids:
+        instance_key = f"backlog_item:{backlog_item_id}"
         state = _artifact_state(snapshot, "story", backlog_item_id=backlog_item_id)
         latest = state.latest
         if state.conflict or roadmap_conflict or lineage.conflict:
@@ -641,43 +686,34 @@ def _story_review_rule(
                 RuleEvaluation(
                     RuleCategory.INVALID,
                     "WORKFLOW_FACT_CONFLICT",
-                    instance_key=f"backlog_item:{backlog_item_id}",
+                    instance_key=instance_key,
                 )
             )
-        elif (
-            latest is not None
-            and latest.status == "pending_review"
-            and (
-                roadmap is None
-                or not _artifact_matches_lineage(latest, lineage, roadmap=roadmap)
-                or backlog_item_id
-                not in {
-                    item.backlog_item_id for item in _current_backlog_items(snapshot)
-                }
-            )
+            continue
+        if latest is None or latest.status != "pending_review":
+            continue
+        if (
+            roadmap is None
+            or not _artifact_matches_lineage(latest, lineage, roadmap=roadmap)
+            or backlog_item_id not in current_item_ids
         ):
             evaluations.append(
                 RuleEvaluation(
                     RuleCategory.INVALID,
                     "STORY_REVIEW_SOURCE_STALE",
-                    instance_key=f"backlog_item:{backlog_item_id}",
+                    instance_key=instance_key,
                 )
             )
-        elif latest is not None and latest.status == "pending_review":
-            if roadmap is None:
-                evaluations.append(
-                    RuleEvaluation(
-                        RuleCategory.INVALID,
-                        "STORY_REVIEW_SOURCE_STALE",
-                        instance_key=f"backlog_item:{backlog_item_id}",
-                    )
-                )
-                continue
+        elif (latest.backlog_artifact_id, backlog_item_id) in delivered_units:
+            evaluations.append(
+                _story_delivery_lock_evaluation(latest, instance_key=instance_key)
+            )
+        else:
             evaluations.append(
                 RuleEvaluation(
                     RuleCategory.WAITING,
                     "STORY_REVIEW_REQUIRED",
-                    instance_key=f"backlog_item:{backlog_item_id}",
+                    instance_key=instance_key,
                     fact_references=(
                         *_lineage_references(lineage),
                         _artifact_reference(roadmap),

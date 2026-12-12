@@ -27,6 +27,7 @@ from services.story_dependencies import (
 )
 from services.story_rank import story_rank_is_valid
 from workflow.contracts import (
+    STORY_REPLACEMENT_DELIVERED,
     NodeDecision,
     TransitionResult,
     WorkflowError,
@@ -232,6 +233,58 @@ def validate_planning_review(
         persisted = request_type.model_validate_json(receipt.request_json)
         if _review_request_matches(persisted, request):
             return _conflict("Planning artifact already has a terminal decision.")
+    return None
+
+
+def validate_story_replacement(
+    session: Session, request: RecordStoryDraft | DecideStory
+) -> WorkflowError | None:
+    """Check exact draft ancestry before claiming a transition receipt."""
+    if isinstance(request, RecordStoryDraft):
+        artifact_id = request.supersedes_story_artifact_id
+    elif request.decision == "accepted":
+        artifact_id = request.story_artifact_id
+    else:
+        return None
+    if artifact_id is None:
+        return None
+    artifact = session.get(StoryArtifact, artifact_id)
+    if (
+        artifact is None
+        or artifact.project_id != request.project_id
+        or artifact.backlog_item_id != request.backlog_item_id
+        or (
+            isinstance(request, DecideStory)
+            and (
+                artifact.content_fingerprint != request.artifact_fingerprint
+                or artifact.supersedes_story_artifact_id is None
+            )
+        )
+        or (
+            isinstance(request, RecordStoryDraft)
+            and (
+                artifact.source_backlog_artifact_id
+                != request.source_backlog_artifact_id
+                or artifact.source_backlog_artifact_fingerprint
+                != request.source_backlog_artifact_fingerprint
+            )
+        )
+    ):
+        return None
+    from services.agent_workbench.story_phase import (  # noqa: PLC0415
+        StoryReplacementDeliveredError,
+        require_story_replacement_open_in_session,
+    )
+
+    try:
+        require_story_replacement_open_in_session(
+            session,
+            project_id=artifact.project_id,
+            backlog_artifact_id=artifact.source_backlog_artifact_id,
+            backlog_item_id=artifact.backlog_item_id,
+        )
+    except StoryReplacementDeliveredError:
+        return STORY_REPLACEMENT_DELIVERED
     return None
 
 

@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from shlex import join
-from typing import Protocol, TypedDict
+from typing import NotRequired, Protocol, TypedDict
 
 from services.application import (
     execution_action_decision_is_transportable,
@@ -17,6 +17,7 @@ from services.specification_source_registration import (
 )
 from services.vision_evidence import VisionEvidenceCollectionError
 from workflow.contracts import (
+    STORY_REPLACEMENT_DELIVERED,
     JsonObject,
     NodeCategory,
     NodeDecision,
@@ -46,9 +47,10 @@ class RenderedCommand(TypedDict):
 
 
 class BlockedCommand(TypedDict):
-    """One graph action withheld by a provider-free host capability check."""
+    """One graph action withheld by a domain or runtime capability check."""
 
     node_id: str
+    instance_key: NotRequired[str | None]
     reason_code: str
     message: str
 
@@ -504,7 +506,19 @@ def render_workflow_next(
         and planning_action_decision_is_transportable(position.project_id, decision)
         and execution_action_decision_is_transportable(decision)
     )
-    blocked_commands: list[BlockedCommand] = []
+    blocked_commands: list[BlockedCommand] = [
+        {
+            "node_id": decision.node_id,
+            "instance_key": decision.instance_key,
+            "reason_code": blocker.code,
+            "message": blocker.message,
+        }
+        for decision in position.decisions
+        if decision.node_id == "planning.story.generate"
+        and decision.category is NodeCategory.BLOCKED
+        for blocker in decision.blockers
+        if blocker.code == STORY_REPLACEMENT_DELIVERED.code.value
+    ]
     executable_candidates: list[NodeDecision] = []
     for decision in candidates:
         capability_method = {

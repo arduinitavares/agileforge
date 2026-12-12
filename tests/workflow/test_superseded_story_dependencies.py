@@ -7,14 +7,17 @@ import json
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, col, create_engine, select
 from sqlmodel.sql.expression import Select
 
+import api as api_module
 import services.story_dependencies as writer
 from cli.workflow_commands import workflow_next
 from models.core import Sprint, Task, UserStory, UserStoryDependency
@@ -50,7 +53,10 @@ from services.agent_workbench.story_phase import (
 )
 from services.application import (
     AgileForgeApplication,
+    DeliveryActionInputService,
+    DeliveryReviewSelectionService,
     PlanningActionSelectionService,
+    StoryCorrectionRequest,
     StoryDependenciesApplyRequest,
     StoryDependencyEdgeRequest,
 )
@@ -90,6 +96,7 @@ from tests.workflow.execution_retry_support import (
     _close_execution_sprint,
     _complete_task,
     _triage_execution_sprint,
+    complete_fixture_story_sprint,
 )
 from tests.workflow.execution_retry_support import _domain as execution_domain
 from tests.workflow.execution_retry_support import _guards as execution_guards
@@ -726,40 +733,7 @@ def test_dependency_reconciliation_uses_current_inspected_scope(  # noqa: PLR091
 def _complete_fixture_story_sprint(
     engine: Engine, scenario: _Scenario, story_id: int
 ) -> int:
-    """Retain a real accepted/start/close/triage history for boundary fixtures."""
-    domain = _domain(engine)
-    binding = _record_sprint_plan_draft(
-        engine,
-        domain,
-        scenario.project_id,
-        story_id,
-        team_name="Completed membership boundary team",
-        idempotency_key="completed-membership-plan",
-    )
-    sprint_id = _accept_and_start_sprint(
-        domain,
-        project_id=scenario.project_id,
-        plan_binding=binding,
-        idempotency_suffix="-completed-membership",
-        engine=engine,
-    )
-    with Session(engine) as session:
-        task_id = (
-            session.exec(select(Task).where(Task.story_id == story_id)).one().task_id
-        )
-        assert task_id is not None
-    execution = execution_domain(engine)
-    _close_execution_sprint(
-        execution,
-        project_id=scenario.project_id,
-        sprint_id=sprint_id,
-        story_id=story_id,
-        task_id=task_id,
-    )
-    _triage_execution_sprint(
-        execution, project_id=scenario.project_id, sprint_id=sprint_id
-    )
-    return sprint_id
+    return complete_fixture_story_sprint(engine, scenario.project_id, story_id)
 
 
 def _completed_history(snapshot: WorkflowFactSnapshot) -> tuple:
@@ -781,7 +755,7 @@ def _completed_history(snapshot: WorkflowFactSnapshot) -> tuple:
 
 def _record_replacement_through_workflow(
     engine: Engine, project_id: int, source_id: int, key: str
-) -> tuple[int, str, str]:
+) -> tuple[int, RecordStoryDraft]:
     """Record one exact correction through the guarded public workflow."""
     domain = _domain(engine)
     with Session(engine) as session:
@@ -809,12 +783,186 @@ def _record_replacement_through_workflow(
     assert result.ok, result
     artifact_id = result.output["story_artifact_id"]
     assert isinstance(artifact_id, int)
-    return artifact_id, request.content_fingerprint, request.backlog_item_id
+    return artifact_id, request
+
+
+def test_completed_sprints_lock_single_and_mixed_story_sets_across_projections(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep both completed units out of the action pool and retain a future unit."""
+    scenario = _seed(engine)
+    with Session(engine) as session:
+        mixed = _draft(session, scenario.artifact_ids[0], item_count=2)
+        delivered, sibling = _decide(session, mixed)
+        session.commit()
+    domain = _domain(engine)
+    pre_delivery = planning_decision(
+        domain.position(scenario.project_id),
+        "planning.story.generate",
+        "backlog_item:PBI-000001",
+    )
+    _complete_fixture_story_sprint(engine, scenario, delivered)
+    _complete_fixture_story_sprint(engine, scenario, scenario.story_ids[1])
+    before = _project_business_rows(engine, scenario.project_id)
+    application = AgileForgeApplication(
+        workflow_domain=domain,
+        delivery_action_input=DeliveryActionInputService(engine=engine),
+    )
+    monkeypatch.setattr(api_module, "_application", lambda: application)
+    client = TestClient(api_module.app)
+    endpoint = f"/api/projects/{scenario.project_id}"
+    position_response = client.get(f"{endpoint}/position")
+    assert position_response.status_code == HTTPStatus.OK
+    projected = position_response.json()
+    blocked_instances = {"backlog_item:PBI-000001", "backlog_item:PBI-000002"}
+    reason = "STORY_REPLACEMENT_DELIVERED"
+    assert {
+        decision["instance_key"]
+        for decision in projected["data"]["decisions"]
+        if decision["category"] == "blocked" and decision["reason_code"] == reason
+    } == blocked_instances
+    assert [
+        action["instance_key"]
+        for action in projected["actions"]
+        if action["endpoint"] == "story/correct"
+    ] == ["backlog_item:PBI-000003"]
+    next_payload = workflow_next(
+        application=application, project_id=scenario.project_id
+    )
+    assert [
+        command["instance_key"]
+        for command in next_payload["commands"]
+        if command["reason_code"] == "STORY_CORRECTION_AVAILABLE"
+    ] == ["backlog_item:PBI-000003"]
+    assert {
+        item.get("instance_key")
+        for item in next_payload["blocked_commands"]
+        if item["reason_code"] == reason and "new Backlog item" in item["message"]
+    } == blocked_instances
+
+    reference = next(
+        ref for ref in pre_delivery.fact_references if ref.fact_type == "story"
+    )
+    body = {
+        "instance_key": pre_delivery.instance_key,
+        "accepted_story_artifact_id": int(reference.fact_id),
+        "accepted_story_artifact_fingerprint": reference.fingerprint,
+        "idempotency_key": "delivered-set-correction",
+        "actor": "operator@example.com",
+    }
+    for _ in range(2):
+        response = client.post(
+            f"{endpoint}/story/correct",
+            headers={
+                "X-AgileForge-Expected-Decision": pre_delivery.decision_fingerprint
+            },
+            json=body,
+        )
+        assert response.status_code == HTTPStatus.CONFLICT
+        assert response.json()["detail"]["error"]["code"] == reason
+        assert "new Backlog item" in response.json()["detail"]["error"]["message"]
+    for story_id in (delivered, sibling):
+        result = application.correct_story(
+            StoryCorrectionRequest(
+                project_id=scenario.project_id,
+                story_id=story_id,
+                guidance="Adjust this Story.",
+                idempotency_key=f"delivered-item-correction-{story_id}",
+                actor="operator@example.com",
+            )
+        )
+        assert not result.ok
+        assert result.error is not None
+        assert result.error.code.value == reason
+    assert _project_business_rows(engine, scenario.project_id) == before
+
+
+def test_pending_correction_cannot_be_accepted_after_delivery(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject stale acceptance and persistence against unchanged delivery facts."""
+    scenario = _seed(engine, count=1)
+    source_id = scenario.artifact_ids[0]
+    artifact_id, draft_request = _record_replacement_through_workflow(
+        engine, scenario.project_id, source_id, "prepared-before-delivery"
+    )
+    domain = _domain(engine)
+    request = DecideStory(
+        **planning_guards(
+            domain.position(scenario.project_id),
+            "planning.story.review",
+            draft_request.instance_key,
+        ),
+        idempotency_key="accept-after-delivery",
+        backlog_item_id=draft_request.backlog_item_id,
+        story_artifact_id=artifact_id,
+        artifact_fingerprint=draft_request.content_fingerprint,
+        decision="accepted",
+        rationale="Review this exact replacement.",
+    )
+    _complete_fixture_story_sprint(engine, scenario, scenario.story_ids[0])
+    before = _project_business_rows(engine, scenario.project_id)
+    position = domain.position(scenario.project_id)
+    review = planning_decision(position, "planning.story.review", request.instance_key)
+    assert review.category is NodeCategory.BLOCKED
+    assert review.reason_code == "STORY_REPLACEMENT_DELIVERED"
+    application = AgileForgeApplication(
+        workflow_domain=domain,
+        delivery_review_selection=DeliveryReviewSelectionService(engine=engine),
+    )
+    monkeypatch.setattr(api_module, "_application", lambda: application)
+    client = TestClient(api_module.app)
+    endpoint = f"/api/projects/{scenario.project_id}"
+    position_payload = client.get(f"{endpoint}/position").json()
+    assert not any(
+        action["endpoint"] == "story/decide" for action in position_payload["actions"]
+    )
+    response = client.post(
+        f"{endpoint}/story/decide",
+        headers={
+            "X-AgileForge-Expected-Decision": request.decision_fingerprint,
+            "X-AgileForge-Expected-Instance": f"backlog_item:{request.backlog_item_id}",
+        },
+        json={
+            "decision": request.decision,
+            "rationale": request.rationale,
+            "idempotency_key": request.idempotency_key,
+            "actor": request.actor,
+        },
+    )
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert response.json()["detail"]["error"]["code"] == review.reason_code
+
+    stale_draft = draft_request.model_copy(
+        update={"idempotency_key": "late-typed-draft"}
+    )
+    for transition in (request, stale_draft):
+        result = domain.transition(transition)
+        assert not result.ok
+        assert result.error is not None
+        assert result.error.code.value == review.reason_code
+    with Session(engine) as session:
+        assert not session.exec(
+            select(WorkflowTransitionReceipt).where(
+                col(WorkflowTransitionReceipt.idempotency_key).in_(
+                    (request.idempotency_key, stale_draft.idempotency_key)
+                )
+            )
+        ).all()
+        draft = session.get_one(StoryArtifact, artifact_id)
+        with pytest.raises(ValueError, match="new Backlog item"):
+            _decide(session, draft)
+        with pytest.raises(ValueError, match="new Backlog item"):
+            _draft(session, artifact_id, "late-draft")
+        session.commit()
+    assert _project_business_rows(engine, scenario.project_id) == before
 
 
 @pytest.mark.parametrize("intermediate_decision", [None, "feedback", "rejected"])
 def test_own_completed_sprint_story_replacement_preserves_pinned_contract(
-    engine: Engine, intermediate_decision: str | None
+    engine: Engine,
+    intermediate_decision: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Current supersession must not revoke the completed Story's acceptance."""
     scenario = _seed(engine)
@@ -830,33 +978,24 @@ def test_own_completed_sprint_story_replacement_preserves_pinned_contract(
     original_tasks = before.tasks
     source_id = scenario.artifact_ids[0]
     intermediate_id = None
-    if intermediate_decision is not None:
-        with Session(engine) as session:
+    # Recreate a history accepted before delivered replacement was locked. Keep
+    # the real artifact, review, validation and dependency writers in the fixture.
+    with monkeypatch.context() as legacy, Session(engine) as session:
+        legacy.setattr(
+            story_phase,
+            "require_story_replacement_open_in_session",
+            lambda *_args, **_kwargs: None,
+        )
+        if intermediate_decision is not None:
             draft = _draft(session, source_id, "intermediate")
             _decide(session, draft, intermediate_decision)
-            session.commit()
             assert draft.story_artifact_id is not None
             source_id = draft.story_artifact_id
             intermediate_id = source_id
-    artifact_id, fingerprint, backlog_item_id = _record_replacement_through_workflow(
-        engine, scenario.project_id, source_id, "completed-own-replacement"
-    )
-    accepted = domain.transition(
-        DecideStory(
-            **planning_guards(
-                domain.position(scenario.project_id),
-                "planning.story.review",
-                f"backlog_item:{backlog_item_id}",
-            ),
-            idempotency_key="completed-own-replacement-accept",
-            backlog_item_id=backlog_item_id,
-            story_artifact_id=artifact_id,
-            artifact_fingerprint=fingerprint,
-            decision="accepted",
-            rationale="Accept this exact correction without rewriting execution.",
-        )
-    )
-    assert accepted.ok, accepted
+        replacement = _draft(session, source_id, "completed-own-replacement")
+        assert _decide(session, replacement)
+        artifact_id = replacement.story_artifact_id
+        session.commit()
     after = _snapshot(engine, scenario)
     assert _completed_history(after) == history
     assert after.tasks == original_tasks
@@ -871,6 +1010,14 @@ def test_own_completed_sprint_story_replacement_preserves_pinned_contract(
     assert not current.is_superseded
     assert current.content_accepted
     assert current.sprint_ids == ()
+    assert (
+        planning_decision(
+            domain.position(scenario.project_id),
+            "planning.story.generate",
+            "backlog_item:PBI-000001",
+        ).reason_code
+        == "STORY_CORRECTION_AVAILABLE"
+    )
     if intermediate_id is not None:
         intermediate = next(
             item
