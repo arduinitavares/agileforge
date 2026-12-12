@@ -53,7 +53,9 @@ from models.workflow import (
 )
 from repositories.workflow import WorkflowFactLoadError, WorkflowFactRepository
 from services.agent_workbench.story_phase import (
+    StoryReplacementDeliveredError,
     load_story_correction_target_in_session,
+    require_story_replacement_open_in_session,
 )
 from services.contracts.backlog import (
     MAX_BACKLOG_CORRECTION_GUIDANCE_CHARS,
@@ -149,6 +151,7 @@ from utils.runtime_config import (
 )
 from utils.runtime_controls import VISION_LEASE_SECONDS
 from workflow.contracts import (
+    STORY_REPLACEMENT_DELIVERED,
     Blocker,
     FactReference,
     FrozenModel,
@@ -1351,6 +1354,8 @@ class DeliveryActionInputService:
                         )
         except AcceptedSpecificationIntegrityError as error:
             return _accepted_specification_input_error(error)
+        except StoryReplacementDeliveredError:
+            return STORY_REPLACEMENT_DELIVERED
         except (ValidationError, ValueError):
             return None
         return payload
@@ -1371,6 +1376,12 @@ class DeliveryActionInputService:
                     story_id=request.story_id,
                 )
                 artifact = target.artifact
+                require_story_replacement_open_in_session(
+                    session,
+                    project_id=project_id,
+                    backlog_artifact_id=artifact.source_backlog_artifact_id,
+                    backlog_item_id=artifact.backlog_item_id,
+                )
                 instance_key = f"backlog_item:{artifact.backlog_item_id}"
                 candidates = tuple(
                     decision
@@ -1431,10 +1442,16 @@ class DeliveryActionInputService:
                 )
         except AcceptedSpecificationIntegrityError as error:
             return _accepted_specification_input_error(error)
-        except (ValidationError, ValueError):
-            return WorkflowError(
-                code=WorkflowErrorCode.WORKFLOW_FACT_CONFLICT,
-                message="The Story correction target no longer matches durable facts.",
+        except (ValidationError, ValueError) as error:
+            return (
+                STORY_REPLACEMENT_DELIVERED
+                if isinstance(error, StoryReplacementDeliveredError)
+                else WorkflowError(
+                    code=WorkflowErrorCode.WORKFLOW_FACT_CONFLICT,
+                    message=(
+                        "The Story correction target no longer matches durable facts."
+                    ),
+                )
             )
 
     def build_backlog_correction(  # noqa: PLR0911
@@ -3204,7 +3221,7 @@ class AgileForgeApplication:
             node_id="planning.story.generate",
         )
 
-    def correct_story_set(
+    def correct_story_set(  # noqa: PLR0911
         self,
         request: StorySetCorrectionRequest,
     ) -> TransitionResult:
@@ -3213,6 +3230,11 @@ class AgileForgeApplication:
         node_id = "planning.story.generate"
         if input_service is None:
             return _transition_not_available(None, node_id)
+        position = self.position(project_id=request.project_id)
+        if _story_replacement_is_blocked(position, node_id, request.instance_key):
+            return TransitionResult(
+                ok=False, position=position, error=STORY_REPLACEMENT_DELIVERED
+            )
         correction_identity: JsonObject = {
             "accepted_story_artifact_id": request.accepted_story_artifact_id,
             "accepted_story_artifact_fingerprint": (
@@ -3235,7 +3257,6 @@ class AgileForgeApplication:
         )
         if replay is not None:
             return replay
-        position = self.position(project_id=request.project_id)
         decision = _unique_available_decision(
             position,
             node_id,
@@ -3312,6 +3333,25 @@ class AgileForgeApplication:
         node_id = "planning.story.generate"
         if input_service is None:
             return _transition_not_available(None, node_id)
+        position = self.position(project_id=request.project_id)
+        decisions = tuple(
+            decision
+            for decision in position.decisions
+            if decision.node_id == node_id
+            and decision.category is NodeCategory.AVAILABLE
+        )
+        prepared = input_service.build_story_correction(
+            project_id=request.project_id,
+            decisions=decisions,
+            request=request,
+        )
+        if (
+            isinstance(prepared, WorkflowError)
+            and prepared.code is WorkflowErrorCode.STORY_REPLACEMENT_DELIVERED
+        ):
+            return TransitionResult(
+                ok=False, position=position, error=STORY_REPLACEMENT_DELIVERED
+            )
         replay = input_service.replay(
             NodeAttemptReplayQuery(
                 project_id=request.project_id,
@@ -3333,18 +3373,6 @@ class AgileForgeApplication:
         )
         if replay is not None:
             return replay
-        position = self.position(project_id=request.project_id)
-        decisions = tuple(
-            decision
-            for decision in position.decisions
-            if decision.node_id == node_id
-            and decision.category is NodeCategory.AVAILABLE
-        )
-        prepared = input_service.build_story_correction(
-            project_id=request.project_id,
-            decisions=decisions,
-            request=request,
-        )
         if isinstance(prepared, WorkflowError):
             return TransitionResult(ok=False, position=position, error=prepared)
         if prepared is None:
@@ -3540,6 +3568,12 @@ class AgileForgeApplication:
         if replay is not None:
             return replay
         position = self.position(project_id=request.project_id)
+        if _story_replacement_is_blocked(
+            position, "planning.story.review", expected.instance_key
+        ):
+            return TransitionResult(
+                ok=False, position=position, error=STORY_REPLACEMENT_DELIVERED
+            )
         decision = _unique_available_decision(
             position,
             "planning.story.review",
@@ -4679,6 +4713,10 @@ class AgileForgeApplication:
         ):
             return _transition_not_available(None, node_id)
         position = self.position(project_id=request.project_id)
+        if _story_replacement_is_blocked(position, node_id, request.instance_key):
+            return TransitionResult(
+                ok=False, position=position, error=STORY_REPLACEMENT_DELIVERED
+            )
         decision = _unique_available_decision(
             position,
             node_id,
@@ -5842,6 +5880,12 @@ def _story_input(
         ):
             message = "Prior Story reference does not match durable lineage."
             raise ValueError(message)
+        require_story_replacement_open_in_session(
+            session,
+            project_id=prior.project_id,
+            backlog_artifact_id=prior.source_backlog_artifact_id,
+            backlog_item_id=prior.backlog_item_id,
+        )
         prior_content = _canonical_artifact(
             prior.canonical_content_json,
             prior.content_fingerprint,
@@ -6685,6 +6729,17 @@ def _fact_reference_shape(
     counts = Counter(item.fact_type for item in decision.fact_references)
     return all(counts[item] == 1 for item in required) and all(
         counts[item] <= 1 for item in optional
+    )
+
+
+def _story_replacement_is_blocked(
+    position: WorkflowPosition, node_id: str, instance_key: str | None
+) -> bool:
+    return any(
+        decision.node_id == node_id
+        and decision.instance_key == instance_key
+        and decision.reason_code == STORY_REPLACEMENT_DELIVERED.code.value
+        for decision in position.decisions
     )
 
 

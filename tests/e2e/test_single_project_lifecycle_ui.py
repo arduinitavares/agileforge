@@ -7029,6 +7029,58 @@ def test_completed_sprint_next_scope_confirms_only_the_projected_future_story(
     context.close()
 
 
+def test_story_stage_keeps_delivered_work_read_only_and_corrects_future_work(
+    dashboard_harness: DashboardHarness,
+) -> None:
+    """Open the historical archive and the future Story correction dialog."""
+    future = _story_correction_action("backlog_item:PBI-000002")
+    fake = _delivery_ready_fake([future])
+    _seed_progressive_stories(fake, 101, 102)
+    delivered = cast("JsonObject", fake.stories[0])
+    delivered.update({"status": "Done", "sprint_selection_state": "selected"})
+    sibling = cast("JsonObject", fake.stories[1]) | {
+        "story_id": 103,
+        "source_story_item_id": "US-003",
+        "backlog_item_id": "PBI-000001",
+    }
+    fake.stories.append(sibling)
+    position = _non_contiguous_story_position(future, future)
+    decisions = cast("list[JsonObject]", position["decisions"])
+    reason = (
+        "This Story set includes delivered work. Use a new Backlog item for changes."
+    )
+    decisions[0].update(
+        {
+            "instance_key": "backlog_item:PBI-000001",
+            "category": "blocked",
+            "reason_code": "STORY_REPLACEMENT_DELIVERED",
+            "recommendation_kind": "required",
+            "blockers": [{"code": "STORY_REPLACEMENT_DELIVERED", "message": reason}],
+        }
+    )
+    position["_actions"] = [future]
+    fake.position_override = position
+
+    context, page = _open_project_page(dashboard_harness, fake)
+    _select_workspace_stage(page, 7)
+    archive = page.locator('[data-completed-stories-archive="true"]')
+    archive.get_by_text("Completed Stories Archive (1 story)").click()
+    expect(archive.get_by_text("PBI-000001")).to_be_visible()
+    expect(page.locator('[data-story-selection-id="101"]')).to_have_count(0)
+    expect(
+        page.locator(
+            '[data-story-selection-id="103"][data-story-selection-intent="select"]'
+        )
+    ).to_be_enabled()
+    expect(
+        page.get_by_role("button", name="Correct Stories for PBI-000001")
+    ).to_have_count(0)
+    expect(page.get_by_text(reason, exact=False).last).to_be_visible()
+    page.get_by_role("button", name="Correct Stories for PBI-000002").click()
+    expect(page.locator("#human-action-dialog")).to_be_visible()
+    context.close()
+
+
 def test_story_selection_stays_locked_through_409_until_current_projection_recovers(
     dashboard_harness: DashboardHarness,
 ) -> None:

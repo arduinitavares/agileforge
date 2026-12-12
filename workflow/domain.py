@@ -52,6 +52,7 @@ from workflow.attempt_ownership import (
     owner_guard_matches,
 )
 from workflow.contracts import (
+    STORY_REPLACEMENT_DELIVERED,
     JsonObject,
     NodeCategory,
     NodeDecision,
@@ -95,6 +96,7 @@ from workflow.handlers import (
     validate_decide_backlog_review,
     validate_planning_review,
 )
+from workflow.handlers.planning import validate_story_replacement
 from workflow.handlers.sprint_retry import execute_sprint_retry_request
 from workflow.requests import (
     AbandonProductGoal,
@@ -713,6 +715,18 @@ class WorkflowDomain:
         existing = self._existing_receipt_claim(session, request)
         if existing is not None:
             return existing
+        if isinstance(request, RecordStoryDraft | DecideStory):
+            delivery_lock = validate_story_replacement(session, request)
+            if delivery_lock is not None:
+                return _ReceiptClaim(
+                    immediate_result=TransitionResult(
+                        ok=False,
+                        position=self._position_in_session(
+                            session, request.project_id, evaluated_at
+                        ),
+                        error=delivery_lock,
+                    ),
+                )
         request_payload = request.model_dump(mode="json")
         request_json = canonical_json(request_payload)
         request_hash = self._request_fingerprint(request)
@@ -1064,6 +1078,13 @@ class WorkflowDomain:
             ),
             None,
         )
+        if (
+            decision is not None
+            and decision.reason_code == STORY_REPLACEMENT_DELIVERED.code.value
+        ):
+            return TransitionResult(
+                ok=False, position=position, error=STORY_REPLACEMENT_DELIVERED
+            )
         if stale_message is None and decision is not None:
             if request.decision_fingerprint != decision.decision_fingerprint:
                 stale_message = "The exact node decision changed."

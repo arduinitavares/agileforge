@@ -7,9 +7,17 @@ from datetime import UTC, datetime
 from functools import cache
 from typing import TYPE_CHECKING, TypedDict
 
+from sqlmodel import Session, col, select
+
+from models.core import Task
 from tests.conftest import fresh_test_engine
-from tests.workflow.execution_fixtures import seed_started_execution
+from tests.workflow.execution_fixtures import (
+    _accept_and_start_sprint,
+    seed_started_execution,
+)
 from tests.workflow.execution_templates import committed_bytes, new_file_engine
+from tests.workflow.test_planning_transitions import _domain as _planning_domain
+from tests.workflow.test_planning_transitions import _record_sprint_plan_draft
 from workflow.clock import FixedClock
 from workflow.definitions.execution import execution_graph
 from workflow.domain import WorkflowDomain
@@ -217,6 +225,46 @@ def completed_sprint_file(
     data, project, sprint, story, task, review = _closed_template()
     engine = new_file_engine(path, data)
     return engine, _domain(engine), project, sprint, story, task, review
+
+
+def complete_fixture_story_sprint(
+    engine: Engine, project_id: int, story_id: int
+) -> int:
+    """Retain a real accepted, started, closed and triaged Sprint for one Story."""
+    domain = _planning_domain(engine)
+    suffix = f"-completed-membership-{story_id}"
+    binding = _record_sprint_plan_draft(
+        engine,
+        domain,
+        project_id,
+        story_id,
+        team_name="Completed membership boundary team",
+        idempotency_key=f"plan{suffix}",
+        assert_empty_execution=False,
+    )
+    sprint_id = _accept_and_start_sprint(
+        domain,
+        project_id=project_id,
+        plan_binding=binding,
+        idempotency_suffix=suffix,
+        engine=engine,
+    )
+    with Session(engine) as session:
+        task_id = session.exec(
+            select(col(Task.task_id)).where(Task.story_id == story_id)
+        ).one()
+        assert task_id is not None
+    execution = _domain(engine)
+    _close_execution_sprint(
+        execution,
+        project_id=project_id,
+        sprint_id=sprint_id,
+        story_id=story_id,
+        task_id=task_id,
+        idempotency_suffix=suffix,
+    )
+    _triage_execution_sprint(execution, project_id=project_id, sprint_id=sprint_id)
+    return sprint_id
 
 
 def _triage_execution_sprint(
