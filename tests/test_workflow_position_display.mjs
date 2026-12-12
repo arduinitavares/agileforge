@@ -1903,6 +1903,54 @@ test('Sprint generation requires a manually entered exact positive integer', asy
     assert.equal(context.sprintCapacityPoints(' 8 '), null);
 });
 
+test('Sprint capacity fit shows the server cohort and escapes Story labels', () => {
+    const context = loadFrontend();
+    const fit = {
+        status: 'fit', max_story_points: 6,
+        selected_story_points: 8, recommended_story_points: 5,
+        recommended: [{ story_id: 2, backlog_item_id: 'PBI-2', story_item_id: 'US-1', title: '<first>', story_points: 5 }],
+        deferred: [{ story_id: 1, backlog_item_id: 'PBI-1', story_item_id: 'US-1', title: 'Defer the dependent', story_points: 3 }],
+        fingerprint: `sha256:${'f'.repeat(64)}`,
+    };
+    const markup = context.sprintCapacityFitMarkup(fit);
+    assert.match(markup, /8 points selected/);
+    assert.match(markup, /5 of 6 points/);
+    assert.match(markup, /PBI-2.*US-1.*&lt;first&gt;/s);
+    assert.match(markup, /PBI-1.*Defer the dependent/s);
+    assert.match(markup, /Apply capacity fit/);
+    assert.doesNotMatch(markup, /<first>/);
+
+    const unavailable = context.sprintCapacityFitMarkup({ status: 'unavailable', message: 'Review dependencies.' });
+    assert.match(unavailable, /Review dependencies/);
+    assert.doesNotMatch(unavailable, /Apply capacity fit/);
+});
+
+test('late Sprint fit reads cannot replace the latest capacity recommendation', async () => {
+    const requests = [];
+    const context = loadFrontend((url) => new Promise((resolve) => requests.push({ url, resolve })));
+    vm.runInContext('selectedProjectId = 7', context);
+    const input = { value: '6' };
+    const panel = context.document.createElement();
+    const form = {
+        isConnected: true,
+        dataset: {},
+        querySelector: (selector) => selector.includes('recommendation') ? panel : input,
+    };
+    const stale = context.refreshSprintCapacityFit(form);
+    input.value = '4';
+    const latest = context.refreshSprintCapacityFit(form);
+    assert.match(requests[0].url, /max_story_points=6$/);
+    assert.match(requests[1].url, /max_story_points=4$/);
+    for (const [request, capacity] of [[requests[1], 4], [requests[0], 6]]) {
+        request.resolve({ ok: true, text: async () => JSON.stringify({ data: {
+            project_id: 7, max_story_points: capacity, status: 'empty', selected_story_points: 8,
+        } }) });
+        await (capacity === 4 ? latest : stale);
+    }
+    assert.match(panel.innerHTML, /4 maximum/);
+    assert.doesNotMatch(panel.innerHTML, /6 maximum/);
+});
+
 test('Sprint generation fails closed for unavailable capacity projections', async () => {
     const context = loadFrontend();
     const candidate = sprintCandidateStory();

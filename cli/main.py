@@ -62,6 +62,7 @@ from services.application import (
     production_application,
 )
 from services.contracts.story import is_story_sentinel_text
+from services.sprint_capacity_fit import SprintCapacityFitRequest
 from services.sprint_ownership import SprintOwnerEvidence, sprint_owner_projection
 from utils.build_identity import BuildIdentityError
 from utils.logging_config import configure_logging
@@ -290,6 +291,14 @@ class _Application(Protocol):
     def apply_story_sprint_selection(
         self,
         request: StorySprintSelectionRequest,
+    ) -> JsonObject: ...
+
+    def sprint_capacity_fit(
+        self, *, project_id: int, max_story_points: int
+    ) -> JsonObject: ...
+
+    def apply_sprint_capacity_fit(
+        self, request: SprintCapacityFitRequest
     ) -> JsonObject: ...
 
     def start_sprint(self, request: SprintStartRequest) -> TransitionResult: ...
@@ -672,6 +681,12 @@ def _install_sprint_reads(
     retry_preview.add_argument("--project-id", type=int, required=True)
     retry_preview.add_argument("--sprint-id", type=int, required=True)
     retry_preview.set_defaults(command_handler=_sprint_retry_preview)
+    capacity_fit = sprint_sub.add_parser(
+        "capacity-fit", help="Preview how the selected Stories fit a capacity."
+    )
+    capacity_fit.add_argument("--project-id", type=int, required=True)
+    capacity_fit.add_argument("--max-story-points", type=int, required=True)
+    capacity_fit.set_defaults(command_handler=_sprint_capacity_fit)
     task = sprint_sub.add_parser("task")
     task_sub = task.add_subparsers(dest="task_action", required=True)
     parsers[("sprint", "task")] = task
@@ -845,6 +860,11 @@ def _install_planning_action_mutations(
     retry.add_argument("--rationale", required=True)
     start = _semantic_leaf(branches[("sprint",)], "start", _sprint_start)
     start.add_argument("--instance-key")
+    capacity_apply = _semantic_leaf(
+        branches[("sprint",)], "apply-capacity-fit", _apply_sprint_capacity_fit
+    )
+    capacity_apply.add_argument("--max-story-points", type=int, required=True)
+    capacity_apply.add_argument("--expected-fingerprint", required=True)
     plan = branches[("sprint",)].add_parser("plan")
     plan_sub = plan.add_subparsers(dest="sprint_plan_action", required=True)
     retire = _semantic_leaf(plan_sub, "retire", _sprint_plan_retire)
@@ -1249,6 +1269,31 @@ def _story_dependencies(
 
 def _sprint_candidates(args: argparse.Namespace, application: _Application) -> int:
     return _emit_read(application.reads.sprint_candidates(project_id=args.project_id))
+
+
+def _sprint_capacity_fit(args: argparse.Namespace, application: _Application) -> int:
+    return _emit_read(
+        application.sprint_capacity_fit(
+            project_id=args.project_id, max_story_points=args.max_story_points
+        )
+    )
+
+
+def _apply_sprint_capacity_fit(
+    args: argparse.Namespace, application: _Application
+) -> int:
+    return _emit_read(
+        application.apply_sprint_capacity_fit(
+            SprintCapacityFitRequest(
+                project_id=args.project_id,
+                max_story_points=args.max_story_points,
+                expected_fingerprint=args.expected_fingerprint,
+                idempotency_key=args.idempotency_key,
+                actor=args.actor,
+                correlation_id=args.correlation_id,
+            )
+        )
+    )
 
 
 def _sprint_history(args: argparse.Namespace, application: _Application) -> int:

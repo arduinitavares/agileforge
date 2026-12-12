@@ -104,6 +104,7 @@ from services.specification_source_registration import (
 from services.specs.accepted_specification import (
     AcceptedSpecification,
     AcceptedSpecificationIntegrityError,
+    load_current_accepted_specification,
     require_current_accepted_specification,
 )
 from services.specs.story_validation_service import (
@@ -113,6 +114,13 @@ from services.specs.story_validation_service import (
     require_story_ready_for_sprint,
     validate_story_with_specification_in_session,
 )
+from services.sprint_capacity_fit import (
+    SprintCapacityFitPreview,
+    SprintCapacityFitRequest,
+    SprintCapacityFitStory,
+    record_sprint_capacity_fit,
+    replay_sprint_capacity_fit,
+)
 from services.sprint_ownership import (
     ResolvedSprintOwner,
     SprintOwnerResolutionError,
@@ -121,6 +129,7 @@ from services.sprint_ownership import (
 from services.sprint_retry import build_sprint_retry_preview
 from services.sprint_selection import (
     SprintSelectionError,
+    recommend_sprint_story_rows,
     require_exact_candidate_story_ids,
     select_sprint_story_rows,
 )
@@ -167,8 +176,10 @@ from workflow.contracts import (
 )
 from workflow.definitions.planning import (
     candidate_set_fingerprint,
+    dependency_review_lifecycle_locked,
     readiness_fingerprint,
     selected_scope_stories,
+    sprint_planning_candidates,
     story_dependency_source_fingerprint,
 )
 from workflow.execution_identity import (
@@ -191,6 +202,8 @@ from workflow.fingerprints import (
     canonical_json,
     canonical_stored_json_hash,
 )
+from workflow.graph import RuleEvaluation
+from workflow.planning_integrity import selected_dependency_active_closure
 from workflow.requests import (
     AbandonProductGoal,
     ApplyStoryDependencies,
@@ -4042,6 +4055,58 @@ class AgileForgeApplication:
         except StorySprintSelectionIntegrityError as error:
             return _selection_integrity_error_response(str(error))
 
+    def sprint_capacity_fit(
+        self, *, project_id: int, max_story_points: int
+    ) -> JsonObject:
+        """Read a deterministic fit for an explicit Sprint capacity."""
+        with Session(self._engine()) as session:
+            if session.get_bind().dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN")
+            try:
+                preview, _ = _load_sprint_capacity_fit(
+                    session, project_id=project_id, max_story_points=max_story_points
+                )
+            except SprintSelectionError as error:
+                if error.code == "PROJECT_NOT_FOUND":
+                    return _story_eligibility_error(code=error.code, message=str(error))
+                preview = SprintCapacityFitPreview(
+                    project_id=project_id,
+                    max_story_points=max_story_points,
+                    status="unavailable",
+                    code=error.code,
+                    message=str(error),
+                )
+        return preview.response()
+
+    def apply_sprint_capacity_fit(
+        self, request: SprintCapacityFitRequest
+    ) -> JsonObject:
+        """Recompute and atomically apply exactly the displayed human choice."""
+        try:
+            with Session(self._engine(), expire_on_commit=False) as session:
+                if session.get_bind().dialect.name == "sqlite":
+                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                replay = replay_sprint_capacity_fit(session, request)
+                if replay is not None:
+                    return replay.response()
+                preview, candidates = _require_current_capacity_fit(session, request)
+                record_sprint_capacity_fit(
+                    session,
+                    request=request,
+                    preview=preview,
+                    selection_fingerprints={
+                        story.story_id: story.sprint_selection_state_fingerprint
+                        for story in candidates
+                    },
+                )
+                _verify_applied_capacity_fit(session, preview)
+                session.commit()
+        except StorySprintSelectionMutationError as error:
+            return _story_eligibility_error(code=error.code, message=str(error))
+        except (StorySprintSelectionIntegrityError, WorkflowFactLoadError) as error:
+            return _selection_integrity_error_response(str(error))
+        return preview.response()
+
     def retire_historical_story_dependency(
         self, request: HistoricalStoryDependencyRetirementRequest
     ) -> TransitionResult:
@@ -6001,6 +6066,171 @@ def _resolve_sprint_capacity(
         cast("int", state["recommended_max_story_points"]),
         cast("Literal['project_metrics']", state["source"]),
         cast("str", state["rationale"]),
+    )
+
+
+def _verify_applied_capacity_fit(
+    session: Session, preview: SprintCapacityFitPreview
+) -> None:
+    session.flush()
+    snapshot = WorkflowFactRepository(session).load(preview.project_id)
+    if {story.story_id for story in selected_scope_stories(snapshot)} != {
+        story.story_id for story in preview.recommended
+    }:
+        message = "Sprint capacity fit did not produce the exact reviewed selection."
+        raise StorySprintSelectionIntegrityError(message)
+
+
+def _require_current_capacity_fit(
+    session: Session, request: SprintCapacityFitRequest
+) -> tuple[SprintCapacityFitPreview, tuple[StoryFact, ...]]:
+    try:
+        preview, candidates = _load_sprint_capacity_fit(
+            session,
+            project_id=request.project_id,
+            max_story_points=request.max_story_points,
+        )
+    except SprintSelectionError as error:
+        raise StorySprintSelectionMutationError(
+            code="SPRINT_CAPACITY_FIT_STALE",
+            message=f"Refresh the capacity fit. {error}",
+        ) from error
+    if preview.fingerprint != request.expected_fingerprint:
+        raise StorySprintSelectionMutationError(
+            code="SPRINT_CAPACITY_FIT_STALE",
+            message=(
+                "The Sprint scope, capacity, or dependency evidence changed. "
+                "Refresh and review the fit."
+            ),
+        )
+    if preview.status != "fit":
+        raise StorySprintSelectionMutationError(
+            code="SPRINT_CAPACITY_FIT_NOT_APPLICABLE",
+            message="Applying a fit requires a recommendation with Stories to defer.",
+        )
+    return preview, candidates
+
+
+def _load_sprint_capacity_fit(
+    session: Session, *, project_id: int, max_story_points: int
+) -> tuple[SprintCapacityFitPreview, tuple[StoryFact, ...]]:
+    if type(max_story_points) is not int or max_story_points <= 0:
+        raise SprintSelectionError(
+            code="SPRINT_CAPACITY_INVALID",
+            message="Enter a positive whole-number Sprint capacity.",
+        )
+    if session.get(Project, project_id) is None:
+        raise SprintSelectionError(
+            code="PROJECT_NOT_FOUND", message="Project was not found."
+        )
+    try:
+        return _build_sprint_capacity_fit(
+            session, project_id=project_id, max_story_points=max_story_points
+        )
+    except SprintSelectionError:
+        raise
+    except (
+        ValueError,
+        TypeError,
+        WorkflowFactLoadError,
+        AcceptedSpecificationIntegrityError,
+    ) as error:
+        raise SprintSelectionError(
+            code="SPRINT_CAPACITY_FIT_INPUT_INVALID",
+            message=str(error) or "Current Story and dependency facts are unavailable.",
+        ) from error
+
+
+def _build_sprint_capacity_fit(
+    session: Session, *, project_id: int, max_story_points: int
+) -> tuple[SprintCapacityFitPreview, tuple[StoryFact, ...]]:
+    snapshot = WorkflowFactRepository(session).load(project_id)
+    if dependency_review_lifecycle_locked(snapshot):
+        raise SprintSelectionError(
+            code="SPRINT_SELECTION_LIFECYCLE_LOCKED",
+            message="Sprint selection is locked by the current Sprint lifecycle.",
+        )
+    candidates = sprint_planning_candidates(snapshot)
+    if isinstance(candidates, RuleEvaluation):
+        raise SprintSelectionError(
+            code=candidates.reason_code,
+            message=(
+                candidates.blockers[0].message
+                if candidates.blockers
+                else "Review current Story readiness and dependencies to fit capacity."
+            ),
+        )
+    specification = load_current_accepted_specification(session, project_id=project_id)
+    if specification is None:
+        raise SprintSelectionError(
+            code="SPRINT_SPECIFICATION_STALE",
+            message="Sprint capacity fitting needs the current accepted Specification.",
+        )
+    rows = _sprint_selection_rows(
+        session,
+        project_id=project_id,
+        accepted_specification=specification,
+        candidates=candidates,
+        dependencies=snapshot.story_dependencies,
+    )
+    result = recommend_sprint_story_rows(rows, max_story_points=max_story_points)
+    by_id = {
+        candidate.story_id: SprintCapacityFitStory(
+            story_id=candidate.story_id,
+            story_item_id=candidate.source_story_item_id,
+            backlog_item_id=cast("str", candidate.backlog_item_id),
+            title=row["planner_story"]["story_title"],
+            story_points=row["story_points"],
+        )
+        for candidate, row in zip(candidates, rows, strict=True)
+    }
+    recommended = tuple(by_id[story_id] for story_id in result.selected_story_ids)
+    deferred = tuple(by_id[story_id] for story_id in result.excluded_story_ids)
+    status: Literal["fit", "within_capacity", "empty"] = "within_capacity"
+    if deferred:
+        status = "fit" if recommended else "empty"
+    preview = SprintCapacityFitPreview(
+        project_id=project_id,
+        max_story_points=max_story_points,
+        status=status,
+        selected_story_points=sum(story.story_points for story in by_id.values()),
+        recommended_story_points=result.story_points_used,
+        recommended=recommended,
+        deferred=deferred,
+    )
+    fingerprint = _sprint_capacity_fit_fingerprint(snapshot, candidates, preview)
+    return preview.model_copy(update={"fingerprint": fingerprint}), candidates
+
+
+def _sprint_capacity_fit_fingerprint(
+    snapshot: WorkflowFactSnapshot,
+    candidates: tuple[StoryFact, ...],
+    preview: SprintCapacityFitPreview,
+) -> str:
+    candidate_ids = tuple(story.story_id for story in candidates)
+    scope_fingerprint = story_dependency_source_fingerprint(candidates)
+    dependencies = snapshot.story_dependencies
+    closure = selected_dependency_active_closure(dependencies, candidate_ids)
+    external_ids = {edge.prerequisite_story_id for edge in closure}.difference(
+        candidate_ids
+    )
+    return canonical_hash(
+        {
+            "schema_version": "agileforge.sprint-capacity-fit.v1",
+            "candidate_set": candidate_set_fingerprint(candidates, dependencies),
+            "dependency_reviews": [
+                review.model_dump(mode="json")
+                for review in snapshot.story_dependency_reviews
+                if review.source_fingerprint == scope_fingerprint
+                and review.selected_story_ids == candidate_ids
+            ],
+            "external_prerequisites": [
+                story.model_dump(mode="json")
+                for story in sorted(snapshot.stories, key=lambda story: story.story_id)
+                if story.story_id in external_ids
+            ],
+            "preview": preview.model_dump(mode="json"),
+        }
     )
 
 
