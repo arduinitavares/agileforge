@@ -40,7 +40,7 @@ from tests.services.test_task_completion_repository_evidence import (
     _policy_command,
     _repository,
 )
-from tests.workflow.execution_fixtures import seed_started_execution
+from tests.workflow.execution_templates import copy_started_execution
 from tests.workflow.test_sprint_retry_schema import _frozen_completed_history
 from workflow.clock import SystemClock
 from workflow.definitions.execution import execution_graph
@@ -191,7 +191,7 @@ def test_linked_worktree_selection_and_acknowledgement_are_semantic(  # noqa: PL
     explicit: bool,
 ) -> None:
     """Ignoring the selected path would silently accept the clean main checkout."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     linked = tmp_path / "linked "
@@ -298,7 +298,7 @@ def test_foreign_repository_refuses_even_with_acknowledgement(  # noqa: PLR0913
     foreign_state: str,
 ) -> None:
     """An unborn foreign repository must not become an acknowledged unavailable one."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     parent = tmp_path / "foreign"
@@ -350,7 +350,7 @@ def test_unavailable_completion_policy_crosses_both_transports(  # noqa: PLR0913
     accepted: bool,
 ) -> None:
     """A lost target cannot silently count as a fully accepted clean completion."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     root.rename(tmp_path / "disappeared-repository")
@@ -429,7 +429,7 @@ def test_exact_replay_after_target_disappearance_and_changed_semantics_refuse(  
     explicit: bool,
 ) -> None:
     """Reverse acknowledgement/path comparisons cannot ignore omitted incoming keys."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     probe = _TransportProbe()
@@ -639,7 +639,7 @@ def test_verification_timeout_refuses_then_reuses_the_unchanged_transport_key(  
     acknowledged: bool,
 ) -> None:
     """A rolled-back timeout must retain the public refusal envelope and retry key."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     probe = _TransportProbe()
@@ -703,7 +703,7 @@ def test_api_explicit_unusable_path_is_generic_in_response_storage_and_replay(  
     accepted: bool,
 ) -> None:
     """An arbitrary explicit path must not expose existence, type, or metadata state."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     probe = _TransportProbe()
@@ -905,7 +905,7 @@ def test_api_failure_after_explicit_capture_redacts_the_public_evidence(
     probe_error: RepositoryProbeErrorCode,
 ) -> None:
     """Post-capture failures must keep explicit-path privacy even at the bound path."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     probe = _TransportProbe()

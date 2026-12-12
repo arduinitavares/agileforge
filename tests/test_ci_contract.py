@@ -19,7 +19,6 @@ PYREPO_CHECK_SOURCE = (
 )
 CANONICAL_PYTHON = "3.13.15"
 CI_UV_VERSION = "0.12.8"
-LINUX_FULL_GATE_TIMEOUT_MINUTES: int = 180
 CONTAINER_FULL_GATE_TIMEOUT_MINUTES: int = 180
 
 
@@ -116,7 +115,6 @@ def test_workflow_has_read_only_permissions_and_cancellation(
 def test_workflow_has_required_runtimes(workflow: dict[str, object]) -> None:
     """Pin every Python CI job to the canonical repository runtime."""
     expected = {
-        "python-313": ("ubuntu-24.04", CANONICAL_PYTHON),
         "linux-container": ("ubuntu-latest", CANONICAL_PYTHON),
         "linux-arm64-production": ("ubuntu-24.04-arm", CANONICAL_PYTHON),
     }
@@ -139,11 +137,9 @@ def test_python_jobs_install_canonical_python_before_use(
 ) -> None:
     """Provision the exact Python before controller or repository execution."""
     first_consumers = {
-        "python-313": "Install pyrepo-check controller",
         "linux-container": "Build pinned Linux test image",
         "linux-arm64-production": "Build native ARM64 production image",
     }
-    install_command = f"uv python install {CANONICAL_PYTHON}"
 
     for job_name, consumer_name in first_consumers.items():
         steps = _steps(_job(workflow, job_name))
@@ -152,11 +148,6 @@ def test_python_jobs_install_canonical_python_before_use(
             for index, step in enumerate(steps)
             if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
         )
-        install_indices = [
-            index
-            for index, step in enumerate(steps)
-            if step.get("run") == install_command
-        ]
         consumer_index = next(
             index
             for index, step in enumerate(steps)
@@ -164,13 +155,9 @@ def test_python_jobs_install_canonical_python_before_use(
         )
 
         assert setup_index < consumer_index
-        if job_name == "python-313":
-            assert len(install_indices) == 1
-            assert setup_index < install_indices[0] < consumer_index
-        else:
-            assert str(steps[consumer_index]["run"]).startswith(
-                f"uv run --no-project --python {CANONICAL_PYTHON} python "
-            )
+        assert str(steps[consumer_index]["run"]).startswith(
+            f"uv run --no-project --python {CANONICAL_PYTHON} python "
+        )
 
 
 def test_native_arm64_job_rehearses_the_built_platform(
@@ -211,51 +198,26 @@ def test_native_arm64_job_rehearses_the_built_platform(
             assert command[command.index("--expect-sha") + 1] == "$GITHUB_SHA"
 
 
-def test_python_jobs_install_playwright_chromium_before_gate(
-    workflow: dict[str, object],
-) -> None:
-    """Provision Chromium before running browser-bearing Python gates."""
-    commands = [
-        run
-        for step in _steps(_job(workflow, "python-313"))
-        if isinstance((run := step.get("run")), str)
-    ]
-    install_command = (
-        "uv run --locked python -m playwright install --with-deps chromium"
+def test_gate_image_provisions_pinned_controller_and_browser() -> None:
+    """The single gate needs the external controller and locked Chromium."""
+    dockerfile = WORKFLOW_PATH.parents[2] / "Dockerfile"
+    source = dockerfile.read_text(encoding="utf-8")
+    development, test = source.split("FROM development AS test")
+    install = " ".join(
+        development.split("FROM runtime-base AS development")[1]
+        .replace("\\", " ")
+        .split()
     )
-
-    assert install_command in commands
-    assert commands.index(install_command) < commands.index("./agileforge-dev check")
-
-
-def test_python_jobs_install_immutable_global_controller_before_gate(
-    workflow: dict[str, object],
-) -> None:
-    """Keep the controller outside the locked Repository Environment."""
-    steps = _steps(_job(workflow, "python-313"))
-    install_index = next(
-        index
-        for index, step in enumerate(steps)
-        if step.get("name") == "Install pyrepo-check controller"
-    )
-    install = steps[install_index]
-    install_command = install.get("run")
-
-    assert isinstance(install_command, str)
-    normalized_install = " ".join(install_command.split())
     assert (
-        f'uv tool install --python 3.13.15 "{PYREPO_CHECK_SOURCE}"'
-        in normalized_install
+        f"uv tool install --python {CANONICAL_PYTHON} '{PYREPO_CHECK_SOURCE}'"
+        in install
     )
-    assert 'echo "$(uv tool dir --bin)" >> "$GITHUB_PATH"' in install_command
-
-    gate_index = next(
-        index
-        for index, step in enumerate(steps)
-        if step.get("name")
-        in {"Run repository quality gate", "Run canonical full gate"}
+    test = test.split("FROM runtime-base AS wheel-builder")[0]
+    assert test.index("uv sync --project /opt/test-dependencies --locked") < test.index(
+        "/opt/test-dependencies/.venv/bin/python -m playwright "
+        "install --with-deps chromium"
     )
-    assert install_index < gate_index
+    assert "ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright" in test
 
 
 def test_actions_and_uv_are_exactly_pinned(workflow: dict[str, object]) -> None:
@@ -287,13 +249,11 @@ def test_actions_and_uv_are_exactly_pinned(workflow: dict[str, object]) -> None:
 
 def test_jobs_invoke_locked_repository_surfaces(workflow: dict[str, object]) -> None:
     """Use uv lock checks and repository-owned quality/runtime entry points."""
-    python_313 = _runs(_job(workflow, "python-313"))
-
-    assert "uv lock --check" in python_313
-    assert "./agileforge-dev check" in python_313
-    assert "uv run --locked pyrepo-check" not in python_313
-    assert "pyrepo-check --python" not in python_313
-    assert "scripts/verify_distribution.py" not in python_313
+    container = _runs(_job(workflow, "linux-container"))
+    assert "./agileforge-dev check" in container
+    assert "uv run --locked pyrepo-check" not in container
+    assert "pyrepo-check --python" not in container
+    assert "scripts/verify_distribution.py" not in container
     frontend_commands = [
         shlex.split(run)
         for step in _steps(_job(workflow, "frontend"))
@@ -426,16 +386,6 @@ def test_linux_container_rehearses_production_and_compose_after_full_gate(
         assert not steps[index].get("continue-on-error", False)
 
 
-def test_linux_full_gate_has_room_for_the_canonical_validation_budget(
-    workflow: dict[str, object],
-) -> None:
-    """Reserve the proven full-gate budget without changing its command."""
-    job = _job(workflow, "python-313")
-
-    assert job["runs-on"] == "ubuntu-24.04"
-    assert job["timeout-minutes"] == LINUX_FULL_GATE_TIMEOUT_MINUTES
-
-
 def test_workflow_has_no_provider_secrets_or_live_markers() -> None:
     """Keep CI offline from provider credentials and live integrations."""
     source = WORKFLOW_PATH.read_text(encoding="utf-8").lower()
@@ -446,3 +396,16 @@ def test_workflow_has_no_provider_secrets_or_live_markers() -> None:
     assert "--live" not in source
     assert "-m integration" not in source
     assert "integration test" not in source
+
+
+def test_only_the_linux_container_runs_the_full_gate(
+    workflow: dict[str, object],
+) -> None:
+    """Prevent a second job from spending the full pytest budget again."""
+    gates = [
+        name
+        for name, job in _mapping(workflow["jobs"]).items()
+        for line in _runs(_mapping(job)).splitlines()
+        if "./agileforge-dev check" in line
+    ]
+    assert gates == ["linux-container"]

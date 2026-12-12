@@ -183,7 +183,8 @@ Native execution is supported on Linux only; macOS and Windows hosts run the
 same commands through the container.
 
 Use the checkout's locked Python 3.13.15 environment and the same `pyrepo-check`
-controller pinned in `.github/workflows/ci.yml`. Run from that checkout's root.
+controller pinned in the development stage of `Dockerfile`. Run from the
+checkout root.
 
 Install the controller separately; `uv sync --frozen` does not install it:
 
@@ -237,6 +238,10 @@ verification in the existing order. Default pytest selection still excludes
 `integration` and blocks external sockets. No timeout, platform marker or
 required check is relaxed by the performance changes.
 
+GitHub Actions runs the full gate once in the pinned Linux test image. That
+job also verifies the launcher, installed AMD64 image and Compose startup.
+Separate jobs exercise the ARM64 image and the complete frontend suite.
+
 The real launcher smoke checks require a clean checkout. Commit the candidate
 locally before this gate; uncommitted changes cause acceptance-mode
 initialization to fail. Run it before requesting final review or merging, after
@@ -254,7 +259,11 @@ same fixture. A per-test lock also serializes concurrent first requests from
 background or TestClient threads. Pure tests no longer build an unused schema.
 Each requested engine still creates a new in-memory SQLite database and the
 complete current schema.
-No rows, engines or mutable schema snapshots are shared between tests.
+Task completion and packet tests that need a standard started Sprint build it
+once per worker and checklist through real planning and acceptance. Only
+immutable SQLite bytes and IDs survive setup. Each case restores an independent
+database before binding its repository or creating any retries. Custom CLI
+checklists, file-based writer tests and tests of seed creation use real setup.
 
 The fixture reuses the existing foreign-key connection listener in `models.db`.
 It adds no duplicate engine-local or global listeners. Cleanup disposes the owned
@@ -265,8 +274,10 @@ rollback and process-ownership tests keep their existing real resources.
 Canonical normalization returns exact built-in JSON scalar values before
 checking the more expensive datetime and container protocols. Subclasses keep
 the previous dispatch path. Key-collision rejection, datetime conversion,
-canonical bytes and SHA-256 inputs are unchanged. There is no cache of mutable
-workflow facts or validation outcomes and no parallel pytest execution.
+canonical bytes and SHA-256 inputs are unchanged. During a single workflow snapshot read,
+a clean session with an active SQLite transaction can reuse an exact verified
+Specification by Project, version and hash. Current-approval checks still run.
+No result carries over to the next read. Pytest still runs serially.
 
 The dashboard's `GET /api/projects` and CLI `project list` share a count-only
 projection. Story and Sprint counts are grouped in SQL rather than loading child
