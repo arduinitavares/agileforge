@@ -12,7 +12,11 @@
     "compose.yaml",
     "pyproject.toml",
     "agileforge-dev",
-    ".github/workflows/*.yml"
+    ".github/workflows/*.yml",
+    "scripts/issue-triage.mjs",
+    "tests/test_issue_triage.mjs",
+    ".github/issue-triage.schema.json",
+    ".github/ai-config.json"
   ],
   "exclude": [
     "*/node_modules/*",
@@ -20,7 +24,11 @@
     "tests/fixtures/*",
     "*/migrations/versions/*_data_dump.py",
     "artifacts/*",
-    ".venv/*"
+    ".venv/*",
+    "*/fixtures/*",
+    "*/__fixtures__/*",
+    "*/generated/*",
+    "*/test_data/*"
   ],
   "context": [
     "AGENTS.md",
