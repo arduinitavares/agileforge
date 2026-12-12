@@ -51,6 +51,7 @@ from models.workflow import (
     StoryArtifactDecision,
     WorkflowTransitionReceipt,
 )
+from repositories.provider_attempts import ProviderAttemptAuditRepository
 from repositories.workflow import WorkflowFactLoadError, WorkflowFactRepository
 from services.agent_workbench.story_phase import (
     load_story_correction_target_in_session,
@@ -223,6 +224,7 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
     from adapters.adk.recipes import AdkRecipeRegistry
+    from services.contracts.provider_activity import ProviderActivitySnapshot
     from services.contracts.provider_retry import ProviderAttemptAudit
     from utils.spec_schemas import ValidationEvidence
     from workflow.attempt_ownership import AttemptOwnershipGuard
@@ -2568,6 +2570,16 @@ class AgileForgeApplication:
             msg = "Dashboard reads require timed snapshot evaluation."
             raise TypeError(msg)
         return self._workflow_domain.evaluation_time()
+
+    def provider_activity(
+        self, *, project_id: int, idempotency_key: str
+    ) -> ProviderActivitySnapshot | None:
+        """Return operator-safe activity for one exact Project action."""
+        return ProviderAttemptAuditRepository(self._engine()).activity(
+            project_id=project_id,
+            idempotency_key=idempotency_key,
+            evaluated_at=self.dashboard_evaluation_time(),
+        )
 
     def position_from_snapshot(
         self,

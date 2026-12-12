@@ -118,6 +118,11 @@ def provider_failure_message(summary: ProviderFailureSummary) -> str:
     )
 
 
+def node_attempt_action_id(attempt_id: int) -> str:
+    """Return the host audit action identity for a durable Node Attempt."""
+    return f"node-attempt:{attempt_id}"
+
+
 class ProviderTransientFailure(RuntimeError):  # noqa: N818 - public contract name
     """Transport exhaustion carrying only its typed sanitized summary."""
 
@@ -408,5 +413,6 @@ __all__ = [
     "ProviderRetryConfig",
     "ProviderTransientFailure",
     "ProviderTryAuditRecord",
+    "node_attempt_action_id",
     "provider_failure_message",
 ]
