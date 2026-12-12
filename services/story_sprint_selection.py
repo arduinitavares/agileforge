@@ -765,11 +765,7 @@ def apply_story_sprint_selection_with_receipt_in_session(
     session: Session,
     request: StorySprintSelectionRequest,
 ) -> StorySprintSelectionFact:
-    """Write a test-owned selection transition with a real completed receipt.
-
-    This narrow caller-session helper exists for fixture setup that needs the
-    same durable event anchor as the production application boundary.
-    """
+    """Record a selection transition and its receipt in the caller's transaction."""
     started_at = datetime.now(tz=UTC)
     receipt = WorkflowTransitionReceipt(
         request_kind="apply_story_sprint_selection",

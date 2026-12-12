@@ -1168,9 +1168,10 @@ def _project_dependency_problem(
     return None
 
 
-def _sprint_join(  # noqa: PLR0911
+def sprint_planning_candidates(  # noqa: PLR0911
     snapshot: WorkflowFactSnapshot,
 ) -> tuple[StoryFact, ...] | RuleEvaluation:
+    """Resolve the reviewed and complete candidate scope for Sprint planning."""
     project_problem = _project_dependency_problem(snapshot)
     if project_problem is not None:
         return project_problem
@@ -1410,7 +1411,7 @@ def _sprint_plan_rule(
         == "SPRINT_PLAN_STALE"
     ):
         return (RuleEvaluation(RuleCategory.INVALID, "SPRINT_PLAN_STALE"),)
-    joined = _sprint_join(snapshot)
+    joined = sprint_planning_candidates(snapshot)
     if isinstance(joined, RuleEvaluation):
         return (joined,)
     if cycle_head is not None:
@@ -1434,7 +1435,7 @@ def _sprint_review_rule(
     cycle_head = _sprint_plan_cycle_head(snapshot, state)
     if cycle_head is None or cycle_head.status != "pending_review":
         return (RuleEvaluation(RuleCategory.SATISFIED, "SPRINT_REVIEW_NOT_PENDING"),)
-    joined = _sprint_join(snapshot)
+    joined = sprint_planning_candidates(snapshot)
     if isinstance(joined, RuleEvaluation):
         if joined.reason_code == "STORY_DEPENDENCY_CYCLE":
             return (joined,)
@@ -1613,7 +1614,7 @@ def _sprint_start_rule(  # noqa: PLR0911
         == "SPRINT_PLAN_STALE"
     ):
         return (RuleEvaluation(RuleCategory.INVALID, "SPRINT_PLAN_STALE"),)
-    joined = _sprint_join(snapshot)
+    joined = sprint_planning_candidates(snapshot)
     if isinstance(joined, RuleEvaluation):
         return (joined,)
     return _sprint_start_evaluation(snapshot, plan, joined)
@@ -1928,5 +1929,6 @@ __all__ = [
     "planning_graph",
     "readiness_fingerprint",
     "selected_scope_stories",
+    "sprint_planning_candidates",
     "story_dependency_source_fingerprint",
 ]
