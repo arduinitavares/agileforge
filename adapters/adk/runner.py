@@ -55,6 +55,7 @@ from services.contracts.provider_retry import (
     ProviderFailureSummary,
     ProviderRetryConfig,
     ProviderTransientFailure,
+    node_attempt_action_id,
     provider_failure_message,
 )
 from utils.generation_policy import RETIRED_GENERATION_ARGUMENTS, get_generation_policy
@@ -69,6 +70,7 @@ from workflow.attempt_ownership import (
     AttemptOwnershipLostError,
     bind_attempt_ownership,
     current_attempt_ownership,
+    notify_attempt_admission,
 )
 from workflow.contracts import (
     JsonObject,
@@ -425,6 +427,7 @@ class AdkWorkflowRunner:
             )
         except AttemptOwnershipLostError:
             return self._ownership_lost_result()
+        notify_attempt_admission()
         with bind_attempt_ownership(guard):
             return self._execute_admitted(request, start_request, context, policy)
 
@@ -582,7 +585,7 @@ class AdkWorkflowRunner:
 
         return ProviderActionContext(
             project_id=start_request.project_id,
-            action_id=f"node-attempt:{attempt_id}",
+            action_id=node_attempt_action_id(attempt_id),
             policy=policy,
             audit=self._domain.provider_attempt_audit(),
             action_deadline=None,
@@ -839,7 +842,7 @@ class AdkWorkflowRunner:
                         audited = (
                             self._domain.provider_attempt_audit().terminal_failure(
                                 project_id=self._config.project_id,
-                                action_id=f"node-attempt:{attempt_id}",
+                                action_id=node_attempt_action_id(attempt_id),
                                 call_id=summary.call_id,
                                 expected_summary=summary,
                             )

@@ -12,6 +12,29 @@ Installing them requires a one-time build over existing events while startup hol
 SQLite's writer reservation. Local reconstruction still reads at most twenty-one
 call rows; this limit detects unsupported history rather than hiding old evidence.
 
+## Live provider activity
+
+The dashboard's pending action panel polls once a second during model-backed
+actions. It shows the physical attempt number and maximum, plus the eligible
+retry time during a confirmed backoff. The CLI reports changes on stderr,
+including through the development and production launchers. Its final result
+still uses the existing stdout format and exit codes.
+
+`GET /api/projects/{project_id}/provider-activity` reads activity for the
+submitted action. Pass the same idempotency key in the
+`X-AgileForge-Activity-Key` header. The response contains a `settled` flag for
+the Node Attempt and one entry per observed provider call. Calls may be
+`sending`, `retry_scheduled`, `terminal`, or `unknown`. It includes the
+captured attempt count and, for a paired retry schedule, its selected delay
+and eligible time. A call with an incomplete pair and no current owner is
+unknown. A schedule that has reached its eligible time is also unknown until
+the next try or a terminal finish is observed.
+
+Activity is a short read of the audit, current ownership, and terminal facts.
+The active owner can renew independently of the attempt's original lease, so
+a long send can stay active beyond that original expiry. The projection
+returns fixed status messages and omits stored provider payload fields.
+
 ## Installation and accepted baselines
 
 `ensure_business_db_ready` is the database DDL installation primitive. It validates the existing

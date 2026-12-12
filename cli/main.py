@@ -9,12 +9,14 @@ import json
 import re
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal, NoReturn, Protocol, cast
 
 from pydantic import TypeAdapter, ValidationError
 
 from cli.production_state import ProductionStateError
+from cli.provider_progress import ProviderActivityReader, watch_provider_progress
 from cli.repository_transfer import RepositoryTransferError
 from cli.workflow_commands import (
     workflow_next,
@@ -2640,7 +2642,19 @@ def main(argv: list[str] | None = None, *, application: object | None = None) ->
         with runtime_access(repository_attachment=attachment):
             configure_logging(console=False)
             selected = cast("_Application", application or production_application())
-            return handler(args, selected)
+            progress = (
+                watch_provider_progress(
+                    selected,
+                    project_id=args.project_id,
+                    idempotency_key=args.idempotency_key,
+                )
+                if hasattr(args, "project_id")
+                and hasattr(args, "idempotency_key")
+                and isinstance(selected, ProviderActivityReader)
+                else nullcontext()
+            )
+            with progress:
+                return handler(args, selected)
     except _ChecklistArgumentError as error:
         _write_json(
             {

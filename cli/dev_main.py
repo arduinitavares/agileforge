@@ -51,6 +51,7 @@ from cli.dev_server import (
     stop_ui,
     wait_for_readiness,
 )
+from cli.provider_progress import PROVIDER_PROGRESS_FD_ENV, relay_provider_progress
 from utils.cli_output import emit
 from utils.generation_policy import get_generation_policy
 from utils.platform_support import (
@@ -146,6 +147,7 @@ class SubprocessCommandRunner:
         *,
         cwd: Path,
         env: Mapping[str, str] | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> CommandResult:
         """Run one child process without invoking a shell."""
         completed = subprocess.run(  # noqa: S603  # nosec B603
@@ -155,6 +157,7 @@ class SubprocessCommandRunner:
             check=False,
             capture_output=True,
             text=True,
+            pass_fds=pass_fds,
         )
         return CommandResult(
             arguments=arguments,
@@ -162,6 +165,23 @@ class SubprocessCommandRunner:
             stdout=completed.stdout,
             stderr=completed.stderr,
         )
+
+    def run_product_cli(
+        self,
+        arguments: tuple[str, ...],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        secret_values: tuple[str, ...],
+    ) -> CommandResult:
+        """Capture result streams while forwarding live provider progress."""
+        with relay_provider_progress(secret_values) as progress_fd:
+            return self.run(
+                arguments,
+                cwd=cwd,
+                env={**env, PROVIDER_PROGRESS_FD_ENV: str(progress_fd)},
+                pass_fds=(progress_fd,),
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -868,11 +888,15 @@ def _run_cli(
     )
     _reject_credential_arguments(forwarded, secret_values=secret_values)
     child_arguments = (sys.executable, "-m", "cli.main", *forwarded)
-    result = runner.run(
-        child_arguments,
-        cwd=profile.checkout.root,
-        env=environment,
-    )
+    if isinstance(runner, SubprocessCommandRunner):
+        result = runner.run_product_cli(
+            child_arguments,
+            cwd=profile.checkout.root,
+            env=environment,
+            secret_values=secret_values,
+        )
+    else:
+        result = runner.run(child_arguments, cwd=profile.checkout.root, env=environment)
 
     if request.json_output:
         production_json = _production_json(
