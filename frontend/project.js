@@ -3961,6 +3961,20 @@ function workspaceTriageMarkup(sprintState, history, actions) {
     return `<section class="rounded-lg border border-slate-200 bg-white p-4" data-workspace-triage="true"><p class="text-xs font-semibold uppercase tracking-wide text-slate-500">Learn and triage</p><p class="mt-1 text-sm text-slate-700">${attempt ? `Attempt ${escapeWorkflowText(attempt.ordinal)} · ${escapeWorkflowText(attempt.status)}` : 'Retained execution attempt is unavailable for the selected scope.'}</p>${triage ? `<div class="mt-3 text-sm text-slate-700">${triage.length ? triage.map((entry) => `<div class="mt-2 rounded border border-slate-200 bg-slate-50 p-2">${humanValueMarkup(entry)}</div>`).join('') : 'No retained triage entries.'}</div>` : '<p class="mt-3 text-sm text-slate-600">Triage evidence unavailable.</p>'}${workspaceScopedActionMarkup(triageAction, 'Record Sprint triage')}</section>`;
 }
 
+function storyDeliveryLockMarkup(position) {
+    const decisions = Array.isArray(position?.decisions) ? position.decisions : [];
+    const blocked = decisions.filter((decision) => (
+        decision.node_id === 'planning.story.generate'
+        && decision.category === 'blocked'
+        && decision.reason_code === 'STORY_REPLACEMENT_DELIVERED'
+    ));
+    const message = blocked[0]?.blockers?.find((blocker) => blocker.code === blocked[0].reason_code)?.message;
+    const items = blocked.map((decision) => decision.instance_key?.replace(/^backlog_item:/, '')).filter(Boolean);
+    return message && items.length
+        ? `<p class="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700"><strong>${escapeWorkflowText(items.join(', '))}</strong> ${escapeWorkflowText(message)}</p>`
+        : '';
+}
+
 function deliveryPanelMarkup(position, reviews = {}, actions = [], context = {}) {
     const storyItems = Array.isArray(reviews.stories?.items) ? reviews.stories.items : [];
     const backlogState = { position, planningReviews: reviews, actions };
@@ -4013,6 +4027,7 @@ function deliveryPanelMarkup(position, reviews = {}, actions = [], context = {})
     );
 
     const readinessSection = storyReadinessMarkup(stories, context);
+    const storyDeliveryLockSection = storyDeliveryLockMarkup(position);
     const dependencySection = storyDependencyReviewMarkup(dependencyAction, stories, dependencies);
     const candidateSection = sprintCandidatePoolMarkup(candidates);
     const sprintSection = sprintStatusMarkup(
@@ -4051,7 +4066,7 @@ function deliveryPanelMarkup(position, reviews = {}, actions = [], context = {})
     const stageSections = {
         5: [backlogCard, ...actionFor('record_backlog_draft')],
         6: [acceptedRoadmapCard, roadmapCard, ...actionFor('record_roadmap_draft')],
-        7: [...storyReviewCards, readinessSection, dependencySection, candidateSection, ...actionFor('record_story_draft')],
+        7: [...storyReviewCards, readinessSection, storyDeliveryLockSection, dependencySection, candidateSection, ...actionFor('record_story_draft')],
         8: [sprintPlanRetirementMarkup(position, actions), sprintPlanCard, candidateSection, workspaceSprintSection, sprintBoardNavigation, ...actionFor('record_sprint_plan')],
         9: [taskBoard, workspaceSprintContextMarkup(context?.sprintStatus)],
         10: [workspaceCloseStoriesMarkup(context?.sprintStatus, actions)],
@@ -4066,6 +4081,7 @@ function deliveryPanelMarkup(position, reviews = {}, actions = [], context = {})
             sprintSection,
             `<div class="grid gap-4">${[acceptedRoadmapCard, ...allReviewCards].filter(Boolean).join('')}</div>`,
             readinessSection,
+            storyDeliveryLockSection,
             dependencySection,
             candidateSection,
             actionMarkup.length ? actionMarkup.join('') : '',

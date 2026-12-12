@@ -2210,6 +2210,44 @@ test('initial, revision, and correction story actions render distinct intent', (
     assert.ok(correctionMarkup.includes('Correct Stories for PBI-000001: Provide arithmetic sum.'));
 });
 
+test('delivered Story correction shows the Backlog route and leaves future correction available', () => {
+    const context = loadFrontend();
+    const action = (id) => ({
+        node_id: 'planning.story.generate',
+        request_kind: 'record_story_draft',
+        instance_key: `backlog_item:${id}`,
+        endpoint: 'story/correct',
+    });
+    const completed = action('PBI-000001');
+    const future = action('PBI-000002');
+    const position = { decisions: [
+        {
+            ...completed,
+            category: 'blocked',
+            reason_code: 'STORY_REPLACEMENT_DELIVERED',
+            blockers: [{ code: 'STORY_REPLACEMENT_DELIVERED', message: 'This Story set includes delivered work. Use a new Backlog item for changes.' }],
+        },
+        {
+            ...future,
+            category: 'available',
+            reason_code: 'STORY_CORRECTION_AVAILABLE',
+            decision_fingerprint: `sha256:${'b'.repeat(64)}`,
+            fact_references: [{ fact_type: 'story', fact_id: '92', fingerprint: `sha256:${'a'.repeat(64)}` }],
+        },
+    ] };
+    const markup = context.deliveryPanelMarkup(position, {}, [future], {
+        storyDependencies: { stories: [
+            { story_id: 101, backlog_item_id: 'PBI-000001', source_story_item_id: 'US-001', is_closed: true },
+        ] },
+    });
+    assert.ok(markup.includes('Completed Stories Archive (1 story)'));
+    assert.ok(markup.includes('PBI-000001'));
+    assert.ok(markup.includes('Use a new Backlog item for changes.'));
+    assert.ok(!markup.includes('data-story-selection-id="101"'));
+    assert.ok(!markup.includes('Correct Stories for PBI-000001'));
+    assert.ok(markup.includes('Correct Stories for PBI-000002'));
+});
+
 test('unbuildable story correction renders locked state without an action button', () => {
     const context = loadFrontend();
     const action = {
