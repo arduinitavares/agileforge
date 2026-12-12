@@ -30,6 +30,7 @@ from tests.workflow.execution_fixtures import seed_started_execution
 from tests.workflow.execution_retry_support import (
     _complete_execution_sprint,
     _triage_execution_sprint,
+    completed_sprint_file,
 )
 from tests.workflow.test_sprint_retry_execution import _start_retry
 from workflow.clock import FixedClock
@@ -104,9 +105,8 @@ def _application(engine: Engine) -> AgileForgeApplication:
 def triage_seed(tmp_path: Path) -> _TriageSeed:
     """Seed once, dispose, and clone this exact file for equality comparisons."""
     database = tmp_path / "closed-seed.sqlite"
-    with _database(database) as engine:
-        SQLModel.metadata.create_all(engine)
-        _, project_id, sprint_id, _, _, _ = _complete_execution_sprint(engine)
+    engine, _, project_id, sprint_id, _, _, _ = completed_sprint_file(database)
+    engine.dispose()
     return _TriageSeed(database, project_id, sprint_id, f"sprint:{sprint_id}")
 
 

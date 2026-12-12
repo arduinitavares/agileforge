@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import cache
 from typing import TYPE_CHECKING, TypedDict
 
+from tests.conftest import fresh_test_engine
 from tests.workflow.execution_fixtures import seed_started_execution
+from tests.workflow.execution_templates import committed_bytes, new_file_engine
 from workflow.clock import FixedClock
 from workflow.definitions.execution import execution_graph
 from workflow.domain import WorkflowDomain
@@ -19,6 +22,8 @@ from workflow.requests import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from sqlalchemy.engine import Engine
 
     from workflow.contracts import NodeDecision
@@ -195,6 +200,23 @@ def _complete_execution_sprint(
         task_id=task_id,
     )
     return domain, project_id, sprint_id, story_id, task_id, review_fingerprint
+
+
+@cache
+def _closed_template() -> tuple[bytes, int, int, int, int, str]:
+    """Build the shared closed history through the real transitions once."""
+    with fresh_test_engine("sqlite:///:memory:") as source:
+        _, project, sprint, story, task, review = _complete_execution_sprint(source)
+        return committed_bytes(source), project, sprint, story, task, review
+
+
+def completed_sprint_file(
+    path: Path,
+) -> tuple[Engine, WorkflowDomain, int, int, int, int, str]:
+    """Give each retry its own new database, live domain and mutable state."""
+    data, project, sprint, story, task, review = _closed_template()
+    engine = new_file_engine(path, data)
+    return engine, _domain(engine), project, sprint, story, task, review
 
 
 def _triage_execution_sprint(

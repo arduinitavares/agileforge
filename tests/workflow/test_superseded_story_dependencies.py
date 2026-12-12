@@ -7,6 +7,7 @@ import json
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import cache
 from typing import TYPE_CHECKING
 
 import pytest
@@ -81,6 +82,7 @@ from services.story_sprint_selection import (
     apply_story_sprint_selection_with_receipt_in_session,
     story_sprint_selection_fact_in_session,
 )
+from tests.conftest import fresh_test_engine
 from tests.test_story_dependencies import _story_set
 from tests.workflow.execution_fixtures import (
     _accept_and_start_sprint,
@@ -93,6 +95,7 @@ from tests.workflow.execution_retry_support import (
 )
 from tests.workflow.execution_retry_support import _domain as execution_domain
 from tests.workflow.execution_retry_support import _guards as execution_guards
+from tests.workflow.execution_templates import committed_bytes, restore_memory
 from tests.workflow.planning_fixtures import (
     EVALUATED_AT,
     apply_current_dependencies,
@@ -163,6 +166,21 @@ class _Scenario:
 
 
 def _seed(engine: Engine, count: int = 3) -> _Scenario:
+    if engine.url.database != ":memory:":
+        return _build_scenario(engine, count)
+    data, scenario = _scenario_template(count)
+    restore_memory(engine, data)
+    return scenario
+
+
+@cache
+def _scenario_template(count: int) -> tuple[bytes, _Scenario]:
+    with fresh_test_engine("sqlite:///:memory:") as source:
+        scenario = _build_scenario(source, count)
+        return committed_bytes(source), scenario
+
+
+def _build_scenario(engine: Engine, count: int) -> _Scenario:
     requirements = tuple(f"Lifecycle requirement {index}" for index in range(count))
     project_id = seed_accepted_backlog(engine, requirements=requirements)
     domain = _domain(engine)
@@ -2867,6 +2885,29 @@ class _DependencySprint:
 
 def _accepted_dependency_sprint(
     engine: Engine, *, started: bool, story_count: int = 2
+) -> _DependencySprint:
+    if engine.url.database != ":memory:":
+        return _build_dependency_sprint(
+            engine, started=started, story_count=story_count
+        )
+    data, sprint = _dependency_template(started=started, story_count=story_count)
+    restore_memory(engine, data)
+    return sprint
+
+
+@cache
+def _dependency_template(
+    *, started: bool, story_count: int
+) -> tuple[bytes, _DependencySprint]:
+    with fresh_test_engine("sqlite:///:memory:") as source:
+        sprint = _build_dependency_sprint(
+            source, started=started, story_count=story_count
+        )
+        return committed_bytes(source), sprint
+
+
+def _build_dependency_sprint(
+    engine: Engine, *, started: bool, story_count: int
 ) -> _DependencySprint:
     """Seed completed external A, then review and accept B's exact plan publicly."""
     scenario = _seed(engine, count=story_count)

@@ -29,8 +29,8 @@ from services.task_execution_service import (
 )
 from tests.workflow.execution_fixtures import seed_started_execution
 from tests.workflow.execution_retry_support import (
-    _complete_execution_sprint,
     _triage_execution_sprint,
+    completed_sprint_file,
 )
 from tests.workflow.planning_fixtures import (
     apply_current_dependencies,
@@ -41,10 +41,10 @@ from tests.workflow.retry_execution_fixtures import (
     close_retry_sprint,
     close_retry_story,
     complete_retry_task,
+    completed_retry_file,
     record_pending_successor_plan,
     retry_review_request,
     review_retry_sprint,
-    seed_completed_retry_source,
     triage_retry_sprint,
 )
 from workflow.clock import FixedClock
@@ -76,10 +76,8 @@ if TYPE_CHECKING:
 
 
 def _file_domain(path: Path) -> tuple[Engine, WorkflowDomain, int, int, int, int]:
-    engine = create_engine(f"sqlite:///{path.as_posix()}")
-    SQLModel.metadata.create_all(engine)
-    original, project_id, sprint_id, story_id, task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, original, project_id, sprint_id, story_id, task_id, _review = (
+        completed_sprint_file(path)
     )
     _triage_execution_sprint(original, project_id=project_id, sprint_id=sprint_id)
     return (
@@ -513,11 +511,7 @@ def test_multistory_retry_scope_keeps_originals_and_candidate_isolated(
     tmp_path: Path,
 ) -> None:
     """Retry source has B/C fresh work, terminal external A, and unselected D."""
-    engine = create_engine(
-        f"sqlite:///{(tmp_path / 'retry-multistory.sqlite').as_posix()}"
-    )
-    SQLModel.metadata.create_all(engine)
-    source = seed_completed_retry_source(engine)
+    engine, source = completed_retry_file(tmp_path / "retry-multistory.sqlite")
 
     retry_id = _start_retry(
         engine,
@@ -579,9 +573,7 @@ class _RetryMatrixState:
 
 def _new_retry_matrix(tmp_path: Path) -> _RetryMatrixState:
     """Seed terminal history, open retry 2, and prove original replay is immutable."""
-    engine = create_engine(f"sqlite:///{(tmp_path / 'retry-matrix.sqlite').as_posix()}")
-    SQLModel.metadata.create_all(engine)
-    source = seed_completed_retry_source(engine)
+    engine, source = completed_retry_file(tmp_path / "retry-matrix.sqlite")
     original_rows = _raw_rows(engine)
     engine = _reopen_engine(engine)
     retry2 = _start_retry_with_requests(
@@ -882,11 +874,9 @@ def test_retry_task_selection_keeps_older_completed_history_fail_closed(
     expected_reason: str,
 ) -> None:
     """Retry task availability must retain original historical-integrity checks."""
-    engine = create_engine(
-        f"sqlite:///{(tmp_path / f'retry-history-{corruption}.sqlite').as_posix()}"
+    engine, source = completed_retry_file(
+        tmp_path / f"retry-history-{corruption}.sqlite"
     )
-    SQLModel.metadata.create_all(engine)
-    source = seed_completed_retry_source(engine)
     _start_retry_with_requests(
         engine,
         _domain_at(engine, minute=10),
@@ -954,11 +944,7 @@ def test_retry_stage_preserves_required_older_triage_recovery(
     tmp_path: Path,
 ) -> None:
     """Delivery nodes wait, while triage routes required recovery to older Sprint A."""
-    engine = create_engine(
-        f"sqlite:///{(tmp_path / 'retry-missing-history.sqlite').as_posix()}"
-    )
-    SQLModel.metadata.create_all(engine)
-    source = seed_completed_retry_source(engine)
+    engine, source = completed_retry_file(tmp_path / "retry-missing-history.sqlite")
     retry = _start_retry_with_requests(
         engine,
         _domain_at(engine, minute=10),
@@ -1019,11 +1005,7 @@ def test_retry_lifecycle_unlocks_a_real_reviewed_next_plan_candidate(
     tmp_path: Path,
 ) -> None:
     """Candidate D is actionable only after retry 2 has its own terminal triage."""
-    engine = create_engine(
-        f"sqlite:///{(tmp_path / 'retry-next-plan.sqlite').as_posix()}"
-    )
-    SQLModel.metadata.create_all(engine)
-    source = seed_completed_retry_source(engine)
+    engine, source = completed_retry_file(tmp_path / "retry-next-plan.sqlite")
     select_for_sprint(engine, source.candidate_story_id)
     planning_domain = WorkflowDomain(
         engine=engine,
@@ -1136,11 +1118,7 @@ def test_terminal_retry_source_keeps_a_valid_pending_plan_reviewable(
     tmp_path: Path,
 ) -> None:
     """A fully triaged delivery leaves the untouched fourth candidate reviewable."""
-    engine = create_engine(
-        f"sqlite:///{(tmp_path / 'retry-pending-plan.sqlite').as_posix()}"
-    )
-    SQLModel.metadata.create_all(engine)
-    source = seed_completed_retry_source(engine)
+    engine, source = completed_retry_file(tmp_path / "retry-pending-plan.sqlite")
     domain, plan_id = record_pending_successor_plan(engine, source)
     with Session(engine) as session:
         snapshot = WorkflowFactRepository(session).load(source.project_id)

@@ -263,7 +263,16 @@ Task completion and packet tests that need a standard started Sprint build it
 once per worker and checklist through real planning and acceptance. Only
 immutable SQLite bytes and IDs survive setup. Each case restores an independent
 database before binding its repository or creating any retries. Custom CLI
-checklists, file-based writer tests and tests of seed creation use real setup.
+checklists and tests of seed creation use their own setup.
+
+Dependency and retry tests also reuse committed histories built through the
+real workflow. Each case gets a fresh database. File-backed retry tests create
+an exclusive file in their own temporary directory and reopen it normally.
+Domains, mutable replay inputs, failure injection and repository bindings
+belong to the individual test. Exercise the copy and replay boundaries with
+`uv run --locked pytest -q tests/workflow/test_execution_template.py tests/workflow/test_sprint_templates.py`
+inside the development container. This four-case check took 16.53 seconds in
+pytest on the emulated Linux host described in the [timing notes](docs/testing/sprint-fixture-timings.md).
 
 The fixture reuses the existing foreign-key connection listener in `models.db`.
 It adds no duplicate engine-local or global listeners. Cleanup disposes the owned
@@ -318,7 +327,8 @@ performs checks and package verification outside pytest.
 
 ### Measured feedback and budgets
 
-Issue #265 measurements used serial runs on a Core Ultra 7 165H host, Windows 11
+For current Linux Sprint fixtures, see the [reproducible 23-case comparison](docs/testing/sprint-fixture-timings.md).
+The earlier #265 measurements below used a Core Ultra 7 165H host, Windows 11
 and Ubuntu 22.04 under WSL2 on ext4, with Python 3.13.15 and warm dependencies.
 The baseline source was `6d434f4d`; each pair uses the same selected test nodes.
 Linux used the CI-pinned controller `8651b8b`; the Windows pair used `a417a5f`
