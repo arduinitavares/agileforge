@@ -27,7 +27,7 @@ from services.specs.story_validation_service import (
     story_validation_input_payload,
 )
 from services.sprint_ownership import SprintOwnerEvidenceError
-from tests.workflow.execution_fixtures import seed_started_execution
+from tests.workflow.execution_templates import copy_started_execution
 from tests.workflow.test_planning_transitions import (
     _domain as _planning_domain,
 )
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
 
 def _seed(engine: Engine) -> tuple[int, int, int, int]:
-    return seed_started_execution(engine)
+    return copy_started_execution(engine)
 
 
 def _replacement_packet_subject(engine: Engine) -> tuple[int, int, int, int, int, int]:

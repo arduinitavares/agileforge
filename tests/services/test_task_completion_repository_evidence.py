@@ -62,6 +62,7 @@ from tests.workflow.execution_retry_support import (
     _close_execution_sprint,
     _triage_execution_sprint,
 )
+from tests.workflow.execution_templates import copy_started_execution
 from tests.workflow.test_sprint_retry_execution import _start_retry
 from workflow.clock import FixedClock
 from workflow.definitions.execution import execution_graph
@@ -176,7 +177,7 @@ def test_completion_records_current_clean_commit_after_older_binding(
     engine: Engine, tmp_path: Path
 ) -> None:
     """Omitting live capture would record no revision or the stale binding HEAD."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     binding_id = _bind(engine, project_id, root)
     with Repo(root) as repo:
@@ -276,7 +277,7 @@ def test_full_capture_precedes_writer_and_replay_skips_all_git_io(
     engine: Engine, tmp_path: Path
 ) -> None:
     """Moving capture under the writer lock or probing replay breaks this contract."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     observed: list[str] = []
@@ -315,7 +316,7 @@ def test_dirty_paths_are_distinct_sorted_and_bounded(
     engine: Engine, tmp_path: Path, extra_paths: int, *, truncated: bool
 ) -> None:
     """Counting status entries or failing to truncate corrupts the recorded paths."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     with Repo(root) as repo:
@@ -348,7 +349,7 @@ def test_dirty_paths_are_distinct_sorted_and_bounded(
 
 def test_unbound_completion_records_explicit_state_without_git(engine: Engine) -> None:
     """A new unbound completion must differ from historical absent evidence."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     with Session(engine) as session:
         project = session.get(Project, project_id)
         assert project is not None
@@ -373,7 +374,7 @@ def test_typed_probe_failure_becomes_safe_unavailable_evidence(
     engine: Engine, tmp_path: Path, failure_phase: str
 ) -> None:
     """Treating a failure as clean or propagating arbitrary stderr loses evidence."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     probe = _ObservedProbe()
@@ -398,7 +399,7 @@ def test_observed_revision_or_binding_change_refuses_without_business_writes(
     engine: Engine, tmp_path: Path, change: str
 ) -> None:
     """Stale prepared HEAD, dirty state, or binding must not bind false evidence."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     probe = _ObservedProbe()
@@ -456,7 +457,7 @@ def test_linked_dirty_target_and_clean_bound_topology_are_distinct(
     engine: Engine, tmp_path: Path
 ) -> None:
     """Inspecting only the main checkout or scanning other status confuses targets."""
-    project_id, _sprint_id, _story_id, _task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, _task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     linked = tmp_path / "linked"
@@ -487,7 +488,7 @@ def test_foreign_identity_refuses_before_full_capture_failure(
     foreign_state: str,
 ) -> None:
     """Full metadata failure must not conceal an observable foreign identity."""
-    project_id, _sprint_id, _story_id, _task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, _task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     parent = tmp_path / "foreign-identity"
@@ -515,7 +516,7 @@ def test_same_repository_metadata_failure_remains_unavailable(
     failed_phase: str,
 ) -> None:
     """Unreadable or same-repository metadata is unavailable, not a known mismatch."""
-    project_id, _sprint_id, _story_id, _task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, _task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     probe = _ObservedProbe()
@@ -542,7 +543,7 @@ def test_explicit_unverifiable_target_refusal_is_durable(
     engine: Engine, tmp_path: Path, *, bound: bool
 ) -> None:
     """Bypassing the receipt for outside mismatches breaks refusal replay."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     if bound:
         bound_parent = tmp_path / "bound"
         bound_parent.mkdir()
@@ -589,7 +590,7 @@ def test_bound_direct_service_requires_preparation_without_full_scan(
     engine: Engine, tmp_path: Path
 ) -> None:
     """Direct callers must not trigger full capture while holding their writer lock."""
-    project_id, sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, sprint_id, _story_id, task_id = copy_started_execution(engine)
     _bind(engine, project_id, _repository(tmp_path))
     command = TaskCompletionInput(
         project_id=project_id,
@@ -611,7 +612,7 @@ def test_retry_completion_captures_its_own_current_revision(
     engine: Engine, tmp_path: Path
 ) -> None:
     """A retry must persist a new capture without replacing original history."""
-    project_id, sprint_id, story_id, task_id = seed_started_execution(engine)
+    project_id, sprint_id, story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     original_domain = _domain(engine)
@@ -663,7 +664,7 @@ def test_preparation_head_race_refusal_uses_durable_receipt(
     engine: Engine, tmp_path: Path
 ) -> None:
     """A preparation race must be refused durably rather than treated as unavailable."""
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, task_id = copy_started_execution(engine)
     _bind(engine, project_id, _repository(tmp_path))
     probe = _ObservedProbe()
     probe.inspect_error = RepositoryProbeErrorCode.REPOSITORY_CHANGED_DURING_PROBE
@@ -685,7 +686,7 @@ def test_selected_unreachable_path_has_safe_typed_unavailable_evidence(
     engine: Engine, tmp_path: Path, selected: str
 ) -> None:
     """Unreachable targets must preserve the selected path without fabricated HEAD."""
-    project_id, _sprint_id, _story_id, _task_id = seed_started_execution(engine)
+    project_id, _sprint_id, _story_id, _task_id = copy_started_execution(engine)
     _bind(engine, project_id, _repository(tmp_path))
     target = tmp_path / "selected-target"
     if selected == "file":
@@ -715,7 +716,7 @@ def _policy_command(
     engine: Engine, tmp_path: Path, *, retry: bool = False
 ) -> tuple[TaskCompletionInput, Path, _ObservedProbe]:
     """Open a real original/retry scope against one disposable clean binding."""
-    project_id, sprint_id, story_id, task_id = seed_started_execution(engine)
+    project_id, sprint_id, story_id, task_id = copy_started_execution(engine)
     root = _repository(tmp_path)
     _bind(engine, project_id, root)
     retry_id: int | None = None

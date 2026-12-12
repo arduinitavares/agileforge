@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
@@ -34,8 +36,10 @@ from utils.agileforge_spec_profile_v2 import (
 from workflow.fingerprints import canonical_json
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from datetime import datetime
 
+    from sqlalchemy.orm import SessionTransaction
     from sqlmodel import Session
 
 AcceptedSpecificationStatus = Literal["approved", "superseded"]
@@ -73,6 +77,59 @@ class AcceptedSpecification:
     source_specification_candidate_fingerprint: str
     canonical_specification_json: str
     payload: SpecificationPayload
+
+
+_READ_SCOPE = "agileforge.workflow_specifications"
+
+
+@dataclass
+class _SpecificationRead:
+    """Successful exact proofs for a single read-only SQLite snapshot."""
+
+    driver: sqlite3.Connection
+    changes: int
+    transaction: SessionTransaction
+    nested: SessionTransaction | None
+    proofs: dict[tuple[int, int, str], AcceptedSpecification] = field(
+        default_factory=dict
+    )
+
+    def matches(self, session: Session) -> bool:
+        return (
+            session.get_transaction() is self.transaction
+            and session.get_nested_transaction() is self.nested
+            and self.driver.in_transaction
+            and self.driver.total_changes == self.changes
+            and not (session.new or session.dirty or session.deleted)
+        )
+
+
+@contextmanager
+def workflow_specification_read(session: Session) -> Iterator[None]:
+    """Reuse exact results only while loading one snapshot in a real transaction.
+
+    A SQLAlchemy transaction alone is insufficient. In legacy SQLite mode
+    SELECT does not start a read transaction and may see a later commit.
+    """
+    previous = session.info.pop(_READ_SCOPE, None)
+    try:
+        transaction = session.get_transaction()
+        if transaction is not None and not (
+            session.new or session.dirty or session.deleted
+        ):
+            driver = session.connection().connection.driver_connection
+            if isinstance(driver, sqlite3.Connection) and driver.in_transaction:
+                session.info[_READ_SCOPE] = _SpecificationRead(
+                    driver,
+                    driver.total_changes,
+                    transaction,
+                    session.get_nested_transaction(),
+                )
+        yield
+    finally:
+        session.info.pop(_READ_SCOPE, None)
+        if previous is not None:
+            session.info[_READ_SCOPE] = previous
 
 
 def _fail(code: str, message: str) -> AcceptedSpecificationIntegrityError:
@@ -352,6 +409,23 @@ def load_accepted_specification(
     spec_hash: str,
 ) -> AcceptedSpecification:
     """Load one exact accepted historical or current contract, or raise."""
+    read = session.info.get(_READ_SCOPE)
+    if not isinstance(read, _SpecificationRead) or not read.matches(session):
+        return _verify_accepted_specification(
+            session, project_id, spec_version_id, spec_hash
+        )
+    key = project_id, spec_version_id, spec_hash
+    if key not in read.proofs:
+        read.proofs[key] = _verify_accepted_specification(session, *key)
+    return read.proofs[key]
+
+
+def _verify_accepted_specification(
+    session: Session,
+    project_id: int,
+    spec_version_id: int,
+    spec_hash: str,
+) -> AcceptedSpecification:
     registry = session.exec(
         select(SpecRegistry).where(
             col(SpecRegistry.project_id) == project_id,
@@ -469,4 +543,5 @@ __all__ = [
     "load_accepted_specification",
     "load_current_accepted_specification",
     "require_current_accepted_specification",
+    "workflow_specification_read",
 ]
