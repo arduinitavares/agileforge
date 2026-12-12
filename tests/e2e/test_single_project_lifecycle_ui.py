@@ -426,6 +426,10 @@ class FakeLifecycle:
         if request.method == "GET":
             if suffix == "/dashboard":
                 return self._dashboard_bundle_response()
+            if suffix == "/provider-activity":
+                return _HTTP_OK, self._success(
+                    {"project_id": _PROJECT_ID, "settled": False, "calls": []}
+                )
             return self._get_response(suffix)
         assert request.method == "POST", f"Unexpected method: {request.method}"
         return self._mutate(
@@ -8319,5 +8323,68 @@ def test_issue_271_current_roadmap_progress_survives_historical_sprint_inspectio
             path=str(tmp_path / "issue-271-current-roadmap-progress.png"),
             full_page=True,
         )
+    finally:
+        context.close()
+
+
+def test_provider_retry_progress_in_pending_panel(
+    dashboard_harness: DashboardHarness,
+) -> None:
+    """Show provider activity only while the exact dashboard mutation is pending."""
+    action = _story_generation_action("backlog_item:PBI-000001")
+    fake = _delivery_ready_fake([action])
+    context, page = _open_project_page(dashboard_harness, fake)
+    pending: list[Route] = []
+    progress_calls: list[str] = []
+    retry_scheduled = False
+    canary = "private raw provider response"
+
+    def activity_read(route: Route) -> None:
+        key = route.request.headers["x-agileforge-activity-key"]
+        progress_calls.append(key)
+        call: JsonObject = {
+            "activity_id": 99,
+            "state": "retry_scheduled" if retry_scheduled else "sending",
+            "try_ordinal": 1,
+            "max_attempts": 3,
+            "next_eligible_retry_at": "2026-12-12T12:00:05Z",
+            "selected_delay_seconds": 4,
+            "outcome": None,
+            "message": canary,
+        }
+        route.fulfill(
+            json={
+                "status": "success",
+                "data": {"project_id": _PROJECT_ID, "settled": False, "calls": [call]},
+            }
+        )
+
+    def hold_mutation(route: Route) -> None:
+        pending.append(route)
+
+    context.route("**/api/projects/1/story/generate", hold_mutation)
+    context.route("**/api/projects/1/provider-activity", activity_read)
+    try:
+        page.locator(
+            '[data-delivery-action-instance="backlog_item:PBI-000001"] button'
+        ).click()
+        dialog = page.locator("#human-action-dialog")
+        expect(dialog).to_be_visible()
+        dialog.locator("#human-action-submit").click()
+        expect(dialog).to_be_hidden()
+        status = page.locator("#provider-activity-status")
+        expect(status).to_have_text("Attempt 1 of 3 · Waiting for provider.")
+        expect(status).to_be_visible()
+        retry_scheduled = True
+        expect(status).to_contain_text("Waiting for provider retry. Eligible at")
+        expect(status).not_to_contain_text(canary)
+        (mutation,) = pending
+        key = fake._request_body(mutation)["idempotency_key"]
+        assert set(progress_calls) == {key}
+
+        fake.handle(mutation)
+        expect(status).to_be_hidden()
+        expect(status).to_have_text("")
+        assert fake.api_errors == []
     finally:
         context.close()
