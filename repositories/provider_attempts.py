@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from hashlib import sha256
 from http import HTTPStatus
 from typing import TYPE_CHECKING
@@ -21,14 +22,28 @@ from models.provider_audit_indexes import (
     provider_identity,
     provider_invalid_predicate,
 )
-from models.workflow import WorkflowNodeAttempt
+from models.workflow import WorkflowNodeAttempt, WorkflowNodeAttemptOutcome
+from services.contracts.provider_activity import (
+    ProviderActivitySnapshot,
+    ProviderCallActivity,
+)
 from services.contracts.provider_retry import (
     ProviderAuditError,
     ProviderFailureSummary,
     ProviderTryAuditRecord,
+    node_attempt_action_id,
+    provider_failure_message,
+)
+from workflow.attempt_ownership import (
+    AttemptOwnershipLostError,
+    as_utc,
+    immutable_attempt_matches,
+    load_attempt_ownership,
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from sqlalchemy.engine import Connection, Engine
 _CALL_IDENTITY_FIELDS: frozenset[str] = frozenset(
     {
@@ -48,6 +63,7 @@ _CALL_IDENTITY_FIELDS: frozenset[str] = frozenset(
     }
 )
 _MAX_CALL_EVENT_ROWS: int = 20
+_MAX_ACTIVITY_EVENT_ROWS: int = 512
 _ACTION_IDENTITY_FIELDS: frozenset[str] = _CALL_IDENTITY_FIELDS - {
     "call_id",
     "model_id",
@@ -67,6 +83,14 @@ def _start_identity(record: ProviderTryAuditRecord) -> dict[str, object]:
     return record.model_dump(
         include=set(_CALL_IDENTITY_FIELDS) | {"try_ordinal", "started_at"}
     )
+
+
+@dataclass(frozen=True)
+class _ActivityEvidence:
+    attempt: WorkflowNodeAttempt
+    events: tuple[WorkflowEvent, ...] | None
+    owner_acquired_at: datetime | None
+    settled: bool
 
 
 class ProviderAttemptAuditRepository:
@@ -204,6 +228,230 @@ class ProviderAttemptAuditRepository:
         except (SQLAlchemyError, ValidationError, ValueError, TypeError):
             raise ProviderAuditError from None
 
+    def activity(
+        self, *, project_id: int, idempotency_key: str, evaluated_at: datetime
+    ) -> ProviderActivitySnapshot | None:
+        """Read an action's bounded audit and authority facts in one short snapshot."""
+        if self._engine.dialect.name != "sqlite":
+            raise ProviderAuditError
+        try:
+            with Session(self._engine) as session:
+                # A deferred BEGIN gives legacy sqlite3 SELECTs one read snapshot.
+                session.connection().exec_driver_sql("BEGIN")
+                if session.get(Project, project_id) is None:
+                    return None
+                evidence = self._activity_evidence(
+                    session, project_id, idempotency_key, evaluated_at
+                )
+            # Validate the event payloads only after releasing the read lock.
+            if evidence is None:
+                return ProviderActivitySnapshot(project_id=project_id)
+            return ProviderActivitySnapshot(
+                project_id=project_id,
+                settled=evidence.settled,
+                calls=_project_calls(evidence, evaluated_at),
+            )
+        except SQLAlchemyError:
+            raise ProviderAuditError from None
+        except (ValidationError, ValueError, TypeError):
+            return ProviderActivitySnapshot(
+                project_id=project_id, calls=(ProviderCallActivity(),)
+            )
+
+    def _activity_evidence(
+        self,
+        session: Session,
+        project_id: int,
+        idempotency_key: str,
+        evaluated_at: datetime,
+    ) -> _ActivityEvidence | None:
+        attempts = session.exec(
+            select(WorkflowNodeAttempt)
+            .where(
+                col(WorkflowNodeAttempt.project_id) == project_id,
+                col(WorkflowNodeAttempt.idempotency_key) == idempotency_key,
+            )
+            .limit(2)
+        ).all()
+        if not attempts:
+            return None
+        attempt = attempts[0]
+        attempt_id = attempt.workflow_node_attempt_id
+        if len(attempts) != 1 or attempt_id is None:
+            return _ActivityEvidence(attempt, None, None, settled=False)
+        settled = (
+            session.exec(
+                select(col(WorkflowNodeAttemptOutcome.status)).where(
+                    col(WorkflowNodeAttemptOutcome.project_id) == project_id,
+                    col(WorkflowNodeAttemptOutcome.workflow_node_attempt_id)
+                    == attempt_id,
+                )
+            ).first()
+            is not None
+        )
+        self._require_indexes(session.connection())
+        try:
+            _reject_invalid_metadata(session, project_id)
+        except ProviderAuditError:
+            return _ActivityEvidence(attempt, None, None, settled=settled)
+        events = session.exec(
+            select(WorkflowEvent)
+            .where(
+                provider_event_predicate(),
+                col(WorkflowEvent.project_id) == project_id,
+                provider_identity("action_id") == node_attempt_action_id(attempt_id),
+            )
+            .order_by(col(WorkflowEvent.event_id))
+            .limit(_MAX_ACTIVITY_EVENT_ROWS + 1)
+        ).all()
+        return _ActivityEvidence(
+            attempt=attempt,
+            events=tuple(events),
+            settled=settled,
+            owner_acquired_at=(
+                _live_owner_acquired_at(session, attempt, evaluated_at)
+                if events and not settled
+                else None
+            ),
+        )
+
+
+def _live_owner_acquired_at(
+    session: Session, attempt: WorkflowNodeAttempt, evaluated_at: datetime
+) -> datetime | None:
+    try:
+        owner = load_attempt_ownership(session, attempt)
+    except AttemptOwnershipLostError:
+        return None
+    if owner is None or not as_utc(owner.acquired_at) <= evaluated_at < as_utc(
+        owner.expires_at
+    ):
+        return None
+    latest = session.exec(
+        select(col(WorkflowNodeAttempt.workflow_node_attempt_id))
+        .where(
+            col(WorkflowNodeAttempt.project_id) == attempt.project_id,
+            col(WorkflowNodeAttempt.node_id) == attempt.node_id,
+            col(WorkflowNodeAttempt.instance_key) == attempt.instance_key,
+        )
+        .order_by(col(WorkflowNodeAttempt.workflow_node_attempt_id).desc())
+        .limit(1)
+    ).first()
+    return (
+        as_utc(owner.acquired_at)
+        if latest == attempt.workflow_node_attempt_id
+        else None
+    )
+
+
+def _project_calls(
+    evidence: _ActivityEvidence, evaluated_at: datetime
+) -> tuple[ProviderCallActivity, ...]:
+    attempt = evidence.attempt
+    attempt_id = attempt.workflow_node_attempt_id
+    events = evidence.events
+    if events == ():
+        return ()
+    if (
+        events is None
+        or len(events) > _MAX_ACTIVITY_EVENT_ROWS
+        or attempt_id is None
+        or not immutable_attempt_matches(attempt)
+    ):
+        return (ProviderCallActivity(),)
+    grouped: dict[str, list[tuple[int, ProviderTryAuditRecord]]] = {}
+    try:
+        for event in events:
+            record = _event_record(event)
+            if (
+                node_attempt_action_id(attempt_id) != record.action_id
+                or event.event_id is None
+            ):
+                return (ProviderCallActivity(),)
+            grouped.setdefault(record.call_id, []).append((event.event_id, record))
+    except (ProviderAuditError, ValidationError, ValueError, TypeError):
+        return (ProviderCallActivity(),)
+
+    calls: list[ProviderCallActivity] = []
+    for group in grouped.values():
+        activity_id = group[0][0]
+        records = [record for _, record in group]
+        if not _attempt_matches_record(attempt, records[0]):
+            calls.append(ProviderCallActivity(activity_id=activity_id))
+            continue
+        try:
+            pairs = _paired_records(records)
+            calls.append(
+                _project_call(
+                    activity_id,
+                    pairs,
+                    owner_acquired_at=evidence.owner_acquired_at,
+                    evaluated_at=evaluated_at,
+                )
+            )
+        except (ProviderAuditError, ValidationError):
+            calls.append(ProviderCallActivity(activity_id=activity_id))
+    return tuple(calls)
+
+
+def _project_call(
+    activity_id: int,
+    pairs: list[tuple[ProviderTryAuditRecord, ProviderTryAuditRecord | None]],
+    *,
+    owner_acquired_at: datetime | None,
+    evaluated_at: datetime,
+) -> ProviderCallActivity:
+    start, finish = pairs[-1]
+    live = owner_acquired_at is not None and owner_acquired_at <= pairs[0][0].started_at
+    entry = ProviderCallActivity(
+        activity_id=activity_id,
+        try_ordinal=start.try_ordinal,
+        max_attempts=start.max_attempts,
+    )
+    if finish is None and live:
+        return entry.model_copy(
+            update={
+                "state": "sending",
+                "message": "Waiting for provider.",
+            }
+        )
+    if finish is None:
+        return entry
+    if (eligible := finish.next_eligible_retry_at) is not None:
+        waiting = live and evaluated_at < eligible
+        return entry.model_copy(
+            update={
+                "state": "retry_scheduled" if waiting else "unknown",
+                "message": "Waiting for provider retry." if waiting else entry.message,
+                "next_eligible_retry_at": eligible,
+                "selected_delay_seconds": finish.selected_delay_seconds,
+            }
+        )
+    if finish.disposition in {"exhausted", "not_sent"}:
+        summary = _terminal_summary(pairs)
+        if summary is not None:
+            return entry.model_copy(
+                update={
+                    "state": "terminal",
+                    "outcome": "exhausted",
+                    "try_ordinal": summary.attempts,
+                    "message": provider_failure_message(summary),
+                }
+            )
+    if finish.disposition in {"success", "cancelled", "non_retryable"}:
+        return entry.model_copy(
+            update={
+                "state": "terminal",
+                "outcome": finish.disposition,
+                "message": {
+                    "success": "Provider call completed.",
+                    "cancelled": "Provider call cancelled.",
+                    "non_retryable": "Provider call failed.",
+                }[finish.disposition],
+            }
+        )
+    return entry
+
 
 def _validate_host(session: Session, record: ProviderTryAuditRecord) -> None:
     if session.get(Project, record.project_id) is None:
@@ -211,15 +459,22 @@ def _validate_host(session: Session, record: ProviderTryAuditRecord) -> None:
     if record.workflow_node_attempt_id is None:
         return
     attempt = session.get(WorkflowNodeAttempt, record.workflow_node_attempt_id)
-    if attempt is None or (
-        attempt.project_id != record.project_id
-        or attempt.attempt_fingerprint != record.attempt_fingerprint
-        or attempt.node_id != record.node_id
-        or attempt.instance_key != record.instance_key
-        or sha256(attempt.idempotency_key.encode()).hexdigest()
-        != record.idempotency_key_digest
-    ):
+    if attempt is None or not _attempt_matches_record(attempt, record):
         raise ProviderAuditError
+
+
+def _attempt_matches_record(
+    attempt: WorkflowNodeAttempt, record: ProviderTryAuditRecord
+) -> bool:
+    return (
+        attempt.workflow_node_attempt_id == record.workflow_node_attempt_id
+        and attempt.project_id == record.project_id
+        and attempt.attempt_fingerprint == record.attempt_fingerprint
+        and attempt.node_id == record.node_id
+        and attempt.instance_key == record.instance_key
+        and sha256(attempt.idempotency_key.encode()).hexdigest()
+        == record.idempotency_key_digest
+    )
 
 
 def _validate_action(session: Session, record: ProviderTryAuditRecord) -> None:
@@ -300,18 +555,22 @@ def _call_records(
         raise ProviderAuditError
     records: list[ProviderTryAuditRecord] = []
     for event in events:
-        if event.event_metadata is None:
-            raise ProviderAuditError
-        record = ProviderTryAuditRecord.model_validate_json(event.event_metadata)
-        if (
-            event.project_id != record.project_id
-            or record.call_id != call_id
-            or (event.event_type == WorkflowEventType.PROVIDER_TRY_FINISHED)
-            != (record.finished_at is not None)
-        ):
+        record = _event_record(event)
+        if record.call_id != call_id:
             raise ProviderAuditError
         records.append(record)
     return records
+
+
+def _event_record(event: WorkflowEvent) -> ProviderTryAuditRecord:
+    if event.event_metadata is None:
+        raise ProviderAuditError
+    record = ProviderTryAuditRecord.model_validate_json(event.event_metadata)
+    if event.project_id != record.project_id or (
+        event.event_type == WorkflowEventType.PROVIDER_TRY_FINISHED
+    ) != (record.finished_at is not None):
+        raise ProviderAuditError
+    return record
 
 
 def _paired_records(

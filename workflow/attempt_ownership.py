@@ -61,6 +61,25 @@ class AttemptOwnershipGuard:
 _OWNER: ContextVar[AttemptOwnershipGuard | None] = ContextVar(
     "attempt_owner", default=None
 )
+_ADMISSION_NOTICE: ContextVar[Event | None] = ContextVar(
+    "attempt_admission_notice", default=None
+)
+
+
+@contextmanager
+def observe_attempt_admission(notice: Event) -> Iterator[None]:
+    """Bind a process-local notice to this invocation's Node Attempt admission."""
+    token = _ADMISSION_NOTICE.set(notice)
+    try:
+        yield
+    finally:
+        _ADMISSION_NOTICE.reset(token)
+
+
+def notify_attempt_admission() -> None:
+    """Wake an observer after this invocation claims its own attempt."""
+    if (notice := _ADMISSION_NOTICE.get()) is not None:
+        notice.set()
 
 
 @contextmanager

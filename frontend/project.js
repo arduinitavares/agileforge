@@ -107,6 +107,20 @@ const DELIVERY_ACTION_CONFIG = {
     },
 };
 
+const PROVIDER_ACTION_ENDPOINTS = new Set([
+    'vision/bootstrap',
+    'vision/respond',
+    'goals/respond',
+    'specifications/structure',
+    'backlog/generate',
+    'backlog/correct',
+    'roadmap/generate',
+    'story/generate',
+    'story/correct',
+    'sprint/generate',
+]);
+const PROVIDER_ACTIVITY_INTERVAL_MS = 1000;
+
 const LIFECYCLE_CARD_STATES = {
     active: {
         status: 'Active',
@@ -155,6 +169,7 @@ let activeSprintMutation = null;
 let activeSprintRetryMutation = null;
 let activeSprintRetryPreview = null;
 let activeCockpitAction = null;
+let activeProviderActivity = null;
 let activeDeliveryUnreconciled = false;
 let sprintStartRetry = null;
 let backlogFeedbackFocusIntent = false;
@@ -5837,6 +5852,80 @@ async function loadDashboard() {
     }
 }
 
+function providerActivityText(snapshot, projectId) {
+    if (snapshot?.project_id !== projectId || !Array.isArray(snapshot.calls)) {
+        return 'Provider activity is temporarily unavailable.';
+    }
+    const active = snapshot.calls.flatMap((call) => {
+        const ordinal = call?.try_ordinal;
+        const maximum = call?.max_attempts;
+        if (!Number.isInteger(ordinal) || !Number.isInteger(maximum)
+            || ordinal < 1 || ordinal > maximum || maximum > 10) return [];
+        const attempt = `Attempt ${ordinal} of ${maximum} · `;
+        if (call.state === 'sending') return [attempt + 'Waiting for provider.'];
+        if (call.state !== 'retry_scheduled' || typeof call.next_eligible_retry_at !== 'string') {
+            return [];
+        }
+        const eligible = new Date(call.next_eligible_retry_at);
+        if (Number.isNaN(eligible.getTime())) return [];
+        return [attempt + `Waiting for provider retry. Eligible at ${eligible.toLocaleTimeString()}.`];
+    });
+    if (active.length) return active.join('\n');
+    return snapshot.calls.some((call) => call?.state !== 'terminal')
+        ? 'Provider activity is unavailable.' : '';
+}
+
+function setProviderActivityStatus(message) {
+    const panel = document.getElementById('provider-activity-status');
+    if (!panel) return;
+    if (panel.textContent !== message) panel.textContent = message;
+    panel.hidden = !message;
+}
+
+function stopProviderActivity(activity = activeProviderActivity) {
+    if (activity === null || activeProviderActivity !== activity) return;
+    activeProviderActivity = null;
+    window.clearTimeout(activity.timer);
+    activity.controller.abort();
+    setProviderActivityStatus('');
+}
+
+function startProviderActivity(projectId, idempotencyKey) {
+    if (!document.getElementById('provider-activity-status')) return null;
+    stopProviderActivity();
+    const activity = { controller: new AbortController(), timer: null };
+    activeProviderActivity = activity;
+    const stillCurrent = () => activeProviderActivity === activity && projectId === selectedProjectId;
+    const poll = async () => {
+        if (!stillCurrent()) {
+            stopProviderActivity(activity);
+            return;
+        }
+        try {
+            const response = await requestJson(`/api/projects/${projectId}/provider-activity`, {
+                cache: 'no-store',
+                headers: { 'X-AgileForge-Activity-Key': idempotencyKey },
+                signal: activity.controller.signal,
+            });
+            if (!stillCurrent()) return;
+            if (response.data?.project_id === projectId && response.data.settled === true) {
+                stopProviderActivity(activity);
+                return;
+            }
+            setProviderActivityStatus(providerActivityText(response.data, projectId));
+        } catch (_error) {
+            if (stillCurrent()) setProviderActivityStatus('Provider activity is temporarily unavailable.');
+        } finally {
+            if (stillCurrent()) activity.timer = window.setTimeout(poll, PROVIDER_ACTIVITY_INTERVAL_MS);
+            else stopProviderActivity(activity);
+        }
+    };
+    activity.timer = window.setTimeout(poll, PROVIDER_ACTIVITY_INTERVAL_MS);
+    return activity;
+}
+
+window.addEventListener('pagehide', () => stopProviderActivity());
+
 async function postAction(action, fields = {}, options = {}) {
     if (!action) throw new Error('This action is not available in the current lifecycle state.');
     const headers = { 'Content-Type': 'application/json' };
@@ -5852,11 +5941,19 @@ async function postAction(action, fields = {}, options = {}) {
     if (options.expectedSource) {
         headers['X-AgileForge-Expected-Source'] = options.expectedSource;
     }
-    return requestJson(`/api/projects/${selectedProjectId}/${action.endpoint}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(semanticMutationPayload(fields)),
-    });
+    const projectId = selectedProjectId;
+    const payload = semanticMutationPayload(fields);
+    const activity = PROVIDER_ACTION_ENDPOINTS.has(action.endpoint)
+        ? startProviderActivity(projectId, payload.idempotency_key) : null;
+    try {
+        return await requestJson(`/api/projects/${projectId}/${action.endpoint}`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+        });
+    } finally {
+        stopProviderActivity(activity);
+    }
 }
 
 function setDialogError(message) {

@@ -11,7 +11,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Literal, Self, TypedDict, cast
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi import Path as ApiPath
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -73,6 +73,7 @@ from services.application import (
     planning_action_decision_is_transportable,
     production_application,
 )
+from services.contracts.provider_retry import ProviderAuditError
 from services.contracts.specification_source import (
     SPECIFICATION_SOURCE_MAX_BUNDLE_BYTES,
     SPECIFICATION_SOURCE_MAX_DOCUMENT_BYTES,
@@ -102,6 +103,7 @@ from workflow.contracts import (
 )
 
 _FRONTEND_ROOT = files("frontend")
+_MAX_IDEMPOTENCY_KEY_LENGTH = 200
 
 
 @asynccontextmanager
@@ -160,7 +162,7 @@ class MutationApiRequest(BaseModel):
     """Strict transport metadata shared by semantic mutations."""
 
     model_config = ConfigDict(extra="forbid")
-    idempotency_key: str = Field(min_length=1, max_length=200)
+    idempotency_key: str = Field(min_length=1, max_length=_MAX_IDEMPOTENCY_KEY_LENGTH)
     actor: str = Field(min_length=1, max_length=200)
     correlation_id: str | None = Field(default=None, min_length=1)
 
@@ -970,6 +972,31 @@ def get_project_position(project_id: int) -> dict[str, object]:
         "data": position.model_dump(mode="json"),
         "actions": _workflow_actions(position, application=application),
     }
+
+
+@app.get("/api/projects/{project_id}/provider-activity")
+def get_provider_activity(
+    project_id: int,
+    response: Response,
+    idempotency_key: Annotated[
+        str | None, Header(alias="X-AgileForge-Activity-Key")
+    ] = None,
+) -> dict[str, object]:
+    """Read progress for the exact submitted Project action."""
+    if not idempotency_key or len(idempotency_key) > _MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise HTTPException(status_code=400, detail="A valid activity key is required.")
+    try:
+        snapshot = _application().provider_activity(
+            project_id=project_id, idempotency_key=idempotency_key
+        )
+    except ProviderAuditError:
+        raise HTTPException(
+            status_code=503, detail="Provider activity is unavailable."
+        ) from None
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    response.headers["Cache-Control"] = "no-store"
+    return {"status": "success", "data": snapshot.model_dump(mode="json")}
 
 
 _DASHBOARD_SLOT_NAMES: tuple[str, ...] = (
