@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -257,6 +257,9 @@ class FakeLifecycle:
     stories: list[JsonValue] = field(default_factory=list)
     story_dependencies: list[JsonValue] = field(default_factory=list)
     sprint_candidates: list[JsonValue] = field(default_factory=list)
+    capacity_fit_previews: dict[int, JsonObject] = field(default_factory=dict)
+    capacity_fit_requests: list[JsonObject] = field(default_factory=list)
+    capacity_fit_stale: bool = False
     sprint_capacity: JsonObject = field(
         default_factory=lambda: {
             "status": "recommended",
@@ -412,7 +415,8 @@ class FakeLifecycle:
 
     def _dispatch(self, route: Route) -> tuple[int, JsonObject]:
         request = route.request
-        path = urlsplit(request.url).path
+        url = urlsplit(request.url)
+        path = url.path
         if path == "/api/projects":
             if request.method == "GET":
                 items: list[JsonValue] = [] if self.project is None else [self.project]
@@ -423,6 +427,8 @@ class FakeLifecycle:
         assert path.startswith(prefix), f"Unexpected API path: {path}"
         assert self.project is not None, "Project must exist before scoped reads."
         suffix = path.removeprefix(prefix)
+        if suffix == "/sprint/capacity-fit":
+            return self._capacity_fit_response(route, url.query)
         if request.method == "GET":
             if suffix == "/dashboard":
                 return self._dashboard_bundle_response()
@@ -433,6 +439,48 @@ class FakeLifecycle:
             self._request_body(route),
             dict(request.headers),
         )
+
+    def _capacity_fit_response(
+        self, route: Route, query: str
+    ) -> tuple[int, JsonObject]:
+        if route.request.method == "GET":
+            capacity = int(parse_qs(query)["max_story_points"][0])
+            preview = self.capacity_fit_previews.get(capacity)
+            return _HTTP_OK, self._success(
+                preview
+                or {
+                    "project_id": _PROJECT_ID,
+                    "max_story_points": capacity,
+                    "status": "unavailable",
+                    "message": "Current reviewed capacity fit is unavailable.",
+                }
+            )
+        body = self._request_body(route)
+        self.capacity_fit_requests.append(body)
+        if self.capacity_fit_stale:
+            return _HTTP_CONFLICT, {
+                "detail": {
+                    "errors": [
+                        {
+                            "code": "SPRINT_CAPACITY_FIT_STALE",
+                            "message": "The selected scope changed. Review the fit.",
+                        }
+                    ]
+                },
+            }
+        preview = self.capacity_fit_previews[cast("int", body["max_story_points"])]
+        assert body["expected_fingerprint"] == preview["fingerprint"]
+        deferred = {
+            story["story_id"] for story in cast("list[JsonObject]", preview["deferred"])
+        }
+        for story in cast("list[JsonObject]", self.stories):
+            if story["story_id"] in deferred:
+                story["sprint_selection_state"] = "deferred"
+            story["dependency_safe"] = False
+            story["sprint_candidate"] = False
+        self.sprint_candidates = []
+        self.position_override = _delivery_position([])
+        return _HTTP_OK, self._success(preview)
 
     def _get_response(self, suffix: str) -> tuple[int, JsonObject]:
         response: tuple[int, JsonObject] | None = None
@@ -6531,6 +6579,107 @@ def test_first_sprint_capacity_requires_manual_positive_integer(
     assert len(sprint_requests) == 1
     assert sprint_requests[0]["max_story_points"] == _SPRINT_CAPACITY_POINTS
     context.close()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_sprint_capacity_fit_reviews_deferrals_before_one_atomic_apply(
+    dashboard_harness: DashboardHarness, stale: bool
+) -> None:
+    """Edit, dismiss, and apply a server-chosen cohort without generating a plan."""
+    fake = _delivery_ready_fake([_sprint_generation_action()])
+    _seed_progressive_stories(fake, 101, 102)
+    for story in cast("list[JsonObject]", fake.stories):
+        story.update(
+            sprint_selection_state="selected",
+            dependency_safe=True,
+            sprint_candidate=True,
+        )
+    fake.sprint_candidates = list(fake.stories)
+    fake.capacity_fit_stale = stale
+    fingerprint = _fingerprint("e")
+    high_rank: JsonObject = {
+        "story_id": 101,
+        "story_item_id": "US-001",
+        "backlog_item_id": "PBI-000001",
+        "title": "Requires the larger prerequisite",
+        "story_points": 3,
+    }
+    prerequisite: JsonObject = {
+        "story_id": 102,
+        "story_item_id": "US-002",
+        "backlog_item_id": "PBI-000002",
+        "title": "Retain the prerequisite",
+        "story_points": 5,
+    }
+    fake.capacity_fit_previews = {
+        6: {
+            "project_id": _PROJECT_ID,
+            "max_story_points": 6,
+            "status": "fit",
+            "selected_story_points": 8,
+            "recommended_story_points": 5,
+            "recommended": [prerequisite],
+            "deferred": [high_rank],
+            "fingerprint": fingerprint,
+        },
+        4: {
+            "project_id": _PROJECT_ID,
+            "max_story_points": 4,
+            "status": "empty",
+            "selected_story_points": 8,
+            "recommended_story_points": 0,
+            "recommended": [],
+            "deferred": [high_rank, prerequisite],
+            "fingerprint": _fingerprint("f"),
+        },
+    }
+    context, page = _open_project_page(dashboard_harness, fake)
+    try:
+        capacity = page.get_by_label("Maximum story points")
+        capacity.fill("6")
+        recommendation = page.locator("[data-sprint-capacity-recommendation]")
+        expect(recommendation).to_contain_text("5 of 6 points")
+        expect(recommendation).to_contain_text("Keep selected")
+        expect(recommendation).to_contain_text("Retain the prerequisite")
+        expect(recommendation).to_contain_text("Defer")
+        expect(recommendation).to_contain_text("Requires the larger prerequisite")
+        recommendation.get_by_role("button", name="Dismiss").click()
+        expect(
+            recommendation.get_by_role("button", name="Apply capacity fit")
+        ).to_have_count(0)
+        assert fake.capacity_fit_requests == []
+
+        capacity.fill("4")
+        expect(recommendation).to_contain_text("No dependency-safe selection fits")
+        expect(
+            recommendation.get_by_role("button", name="Apply capacity fit")
+        ).to_have_count(0)
+        capacity.fill("6")
+        recommendation.get_by_role("button", name="Apply capacity fit").click()
+
+        if stale:
+            expect(recommendation).to_contain_text("The selected scope changed")
+            expect(
+                recommendation.get_by_role("button", name="Apply capacity fit")
+            ).to_have_count(0)
+            assert len(fake.sprint_candidates) == 2  # noqa: PLR2004
+        else:
+            expect(page.locator("#sprint-capacity-fit-notice")).to_contain_text(
+                "5 of 6 points selected. Confirm dependencies for the updated scope"
+            )
+            expect(
+                page.get_by_role("button", name="Generate Sprint plan")
+            ).to_have_count(0)
+            assert fake.sprint_candidates == []
+        assert len(fake.capacity_fit_requests) == 1
+        request = fake.capacity_fit_requests[0]
+        assert request["expected_fingerprint"] == fingerprint
+        assert request["max_story_points"] == 6  # noqa: PLR2004
+        assert request["actor"] == "dashboard-ui"
+        assert fake.delivery_requests == []
+        assert fake.sprint_selection_requests == []
+    finally:
+        context.close()
 
 
 def test_sprint_generation_posts_a_trimmed_named_team_override(

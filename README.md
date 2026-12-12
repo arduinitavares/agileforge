@@ -152,6 +152,9 @@ credential values.
 If an accepted unstarted Sprint Plan becomes stale, use the explicit
 [Sprint Plan recovery](docs/sprint-plan-recovery.md) before replacement planning.
 
+To review and apply a dependency-safe selection for a lower capacity, see
+[Sprint capacity fitting](docs/sprint-capacity-fit.md).
+
 ## Run with Docker
 
 With a reviewed production image available locally as `agileforge-production:local`,
