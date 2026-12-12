@@ -28,6 +28,7 @@ from tests.adapters.sprint_retry_fixtures import (
     retry_transport_fixture,
 )
 from tests.workflow.execution_fixtures import seed_started_execution
+from tests.workflow.execution_templates import started_execution_template
 from tests.workflow.planning_fixtures import planning_guards
 from tests.workflow.retry_execution_fixtures import (
     close_retry_sprint,
@@ -76,15 +77,18 @@ def completion_engine(
     tmp_path: Path, request: pytest.FixtureRequest
 ) -> Iterator[tuple[Engine, int, int]]:
     """Accept the equals-bearing checklist before starting a disposable Sprint."""
-    engine = create_engine(f"sqlite:///{tmp_path / 'completion.db'}")
-    SQLModel.metadata.create_all(engine)
-    project_id, _sprint_id, _story_id, task_id = seed_started_execution(
-        engine,
-        checklist_items=cast(
-            "tuple[str, ...]", getattr(request, "param", tuple(_CHECKLIST))
-        ),
-    )
+    path = tmp_path / "completion.db"
+    checklist = cast("tuple[str, ...]", getattr(request, "param", tuple(_CHECKLIST)))
+    engine = create_engine(f"sqlite:///{path}")
     try:
+        if checklist == tuple(_CHECKLIST):
+            data, ids = started_execution_template(checklist)
+            with path.open("xb") as database:
+                database.write(data)
+        else:
+            SQLModel.metadata.create_all(engine)
+            ids = seed_started_execution(engine, checklist_items=checklist)
+        project_id, _sprint_id, _story_id, task_id = ids
         yield engine, project_id, task_id
     finally:
         engine.dispose()

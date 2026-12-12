@@ -84,6 +84,7 @@ from services.planning_lineage import (
 from services.specs.accepted_specification import (
     AcceptedSpecificationIntegrityError,
     load_accepted_specification,
+    workflow_specification_read,
 )
 from services.specs.candidate_contract import (
     SpecificationCandidateEnvelope,
@@ -354,7 +355,7 @@ class WorkflowFactRepository:
     def load(self, project_id: int) -> WorkflowFactSnapshot:
         """Load every currently persisted workflow fact for one Project."""
         self._identity_token = object()
-        with self._session.no_autoflush:
+        with self._session.no_autoflush, workflow_specification_read(self._session):
             return self._load(project_id)
 
     def load_product_goal_interview_snapshot(
@@ -3313,8 +3314,16 @@ class WorkflowFactRepository:
             for membership in memberships
             if membership.sprint_id in completed_sprint_ids
         )
+        eligibility_by_story_id = {
+            story_id: story_structural_eligibility(self._session, story=row)
+            for story_id, row in stories_by_id.items()
+        }
         blockers = self._story_readiness_blockers(
-            rows,
+            frozenset(
+                story_id
+                for story_id, (eligible, _) in eligibility_by_story_id.items()
+                if eligible
+            ),
             tuple(
                 row
                 for row in dependencies
@@ -3330,10 +3339,6 @@ class WorkflowFactRepository:
             )
         except StorySprintSelectionIntegrityError as error:
             raise self._error(str(error)) from error
-        eligibility_by_story_id = {
-            story_id: story_structural_eligibility(self._session, story=row)
-            for story_id, row in stories_by_id.items()
-        }
         selected_scope_entries: list[SelectedScopeStory] = []
         for story_id, row in stories_by_id.items():
             selection = selection_by_story_id[story_id]
@@ -4698,24 +4703,21 @@ class WorkflowFactRepository:
     def _error(message: str) -> WorkflowFactLoadError:
         return WorkflowFactLoadError(message)
 
+    @staticmethod
     def _story_readiness_blockers(
-        self,
-        stories: Iterable[UserStory],
+        ready_story_ids: frozenset[int],
         dependencies: Iterable[UserStoryDependency],
         stories_by_id: dict[int, UserStory],
         *,
         completed_story_ids: frozenset[int],
     ) -> dict[int, tuple[str, ...]]:
         blockers: dict[int, list[str]] = {story_id: [] for story_id in stories_by_id}
-        for story in stories:
-            story_id = WorkflowFactRepository._required_id(story.story_id, "story")
+        for story_id, story in stories_by_id.items():
             if story.is_superseded:
                 blockers[story_id].append("STORY_SUPERSEDED")
             if story.accepted_spec_version_id is None:
                 blockers[story_id].append("SPECIFICATION_NOT_ACCEPTED")
-            try:
-                require_story_ready_for_sprint(self._session, story=story)
-            except StoryValidationReadinessError:
+            if story_id not in ready_story_ids:
                 blockers[story_id].append("STORY_VALIDATION_REQUIRED")
         for dependency in dependencies:
             if dependency.status not in {"active", "proposed"}:
