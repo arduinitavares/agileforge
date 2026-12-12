@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
 from typing import TYPE_CHECKING
 
 from sqlmodel import Session, select
@@ -11,8 +12,14 @@ from sqlmodel import Session, select
 from models.core import Task
 from repositories.workflow import WorkflowFactRepository
 from services.contracts.sprint import SprintPlannerOutput
+from tests.conftest import fresh_test_engine
 from tests.workflow.execution_fixtures import unbind_synthetic_execution_repository
 from tests.workflow.execution_retry_support import _close_execution_sprint
+from tests.workflow.execution_templates import (
+    committed_bytes,
+    new_file_engine,
+    restore_memory,
+)
 from tests.workflow.planning_fixtures import (
     apply_current_dependencies,
     planning_guards,
@@ -43,6 +50,9 @@ from workflow.requests import (
 from workflow.requests.planning import ReviewedDependencyEdge
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
     from sqlalchemy.engine import Engine
 
 
@@ -244,7 +254,7 @@ def _complete_story_without_closing_sprint(
     task_id: int,
     story_id: int,
     key: str,
-) -> tuple[CompleteTask, dict[str, object]]:
+) -> tuple[CompleteTask, Mapping[str, object]]:
     """Complete one Story while leaving its Sprint open for later scoped work."""
     position = domain.position(project_id)
     task = next(
@@ -292,7 +302,7 @@ def _complete_story_without_closing_sprint(
             known_gaps="None.",
         )
     ).ok
-    return task_request, dict(completed.output)
+    return task_request, completed.output
 
 
 def _triage(
@@ -512,7 +522,70 @@ def triage_retry_sprint(
     return request
 
 
+@dataclass(frozen=True)
+class _RetryHistory:
+    """Only immutable values can cross test boundaries."""
+
+    project_id: int
+    source_sprint_id: int
+    external_story_id: int
+    first_story_id: int
+    second_story_id: int
+    candidate_story_id: int
+    external_task_id: int
+    first_task_id: int
+    second_task_id: int
+    request_json: str
+    frozen_output: Mapping[str, object]
+
+    def bind(self, engine: Engine) -> CompletedRetrySource:
+        """Recreate the domain and replay payloads for this copy alone."""
+        return CompletedRetrySource(
+            domain=WorkflowDomain(
+                engine=engine,
+                graph=project_graph(),
+                clock=FixedClock(now_value=datetime(2026, 9, 9, 9, 10, tzinfo=UTC)),
+            ),
+            project_id=self.project_id,
+            source_sprint_id=self.source_sprint_id,
+            external_story_id=self.external_story_id,
+            first_story_id=self.first_story_id,
+            second_story_id=self.second_story_id,
+            candidate_story_id=self.candidate_story_id,
+            external_task_id=self.external_task_id,
+            first_task_id=self.first_task_id,
+            second_task_id=self.second_task_id,
+            original_first_task_request=CompleteTask.model_validate_json(
+                self.request_json
+            ),
+            original_first_task_output=dict(self.frozen_output),
+        )
+
+
+@cache
+def _retry_template() -> tuple[bytes, _RetryHistory]:
+    with fresh_test_engine("sqlite:///:memory:") as source:
+        history = _build_retry_history(source)
+        return committed_bytes(source), history
+
+
+def completed_retry_file(path: Path) -> tuple[Engine, CompletedRetrySource]:
+    """Start each multistory retry test with its own reconnectable file."""
+    data, history = _retry_template()
+    engine = new_file_engine(path, data)
+    return engine, history.bind(engine)
+
+
 def seed_completed_retry_source(engine: Engine) -> CompletedRetrySource:
+    """Restore a fresh memory database or build directly on an existing file."""
+    if engine.url.database not in (None, ":memory:"):
+        return _build_retry_history(engine).bind(engine)
+    data, history = _retry_template()
+    restore_memory(engine, data)
+    return history.bind(engine)
+
+
+def _build_retry_history(engine: Engine) -> _RetryHistory:
     """Create A completed externally, B/C completed in source, and D unselected."""
     requirements = (
         "Complete external dependency A",
@@ -618,12 +691,7 @@ def seed_completed_retry_source(engine: Engine) -> CompletedRetrySource:
         sprint_id=source_sprint_id,
         key="retry-fixture-triage-source",
     )
-    return CompletedRetrySource(
-        domain=WorkflowDomain(
-            engine=engine,
-            graph=project_graph(),
-            clock=FixedClock(now_value=datetime(2026, 9, 9, 9, 10, tzinfo=UTC)),
-        ),
+    return _RetryHistory(
         project_id=project_id,
         source_sprint_id=source_sprint_id,
         external_story_id=external_story_id,
@@ -633,8 +701,8 @@ def seed_completed_retry_source(engine: Engine) -> CompletedRetrySource:
         external_task_id=external_task_id,
         first_task_id=first_task_id,
         second_task_id=second_task_id,
-        original_first_task_request=original_first_task_request,
-        original_first_task_output=original_first_task_output,
+        request_json=original_first_task_request.model_dump_json(),
+        frozen_output=original_first_task_output,
     )
 
 

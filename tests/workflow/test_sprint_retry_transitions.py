@@ -58,9 +58,9 @@ from tests.workflow.execution_fixtures import (
 )
 from tests.workflow.execution_retry_support import (
     _close_execution_sprint,
-    _complete_execution_sprint,
     _domain,
     _triage_execution_sprint,
+    completed_sprint_file,
 )
 from workflow.clock import FixedClock
 from workflow.contracts import TransitionResult, WorkflowErrorCode
@@ -234,9 +234,8 @@ def test_retry_preview_is_read_only_for_exact_completed_triaged_sprint(
     tmp_path: Path,
 ) -> None:
     """Preview exposes only the selected completed Sprint without persistence."""
-    engine = _file_engine(tmp_path / "retry-preview.sqlite")
-    domain, project_id, sprint_id, story_id, task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, story_id, task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-preview.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -261,9 +260,8 @@ def test_confirmed_retry_creates_planned_scope_then_requires_explicit_start(
     tmp_path: Path,
 ) -> None:
     """A confirmed retry is atomic and the new attempt does not auto-start."""
-    engine = _file_engine(tmp_path / "retry-transition.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-transition.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     retry_domain = WorkflowDomain(
@@ -409,9 +407,8 @@ def test_accepted_root_drift_rejects_preview_and_positioned_retry_without_writes
     tmp_path: Path,
 ) -> None:
     """Current accepted Vision/Goal/Spec authority must still match Sprint start."""
-    engine = _file_engine(tmp_path / "retry-accepted-root-drift.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-accepted-root-drift.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -477,9 +474,8 @@ def test_accepted_root_drift_rejects_positioned_retry_start_without_writes(
     tmp_path: Path,
 ) -> None:
     """A planned retry cannot start after the accepted root authority changes."""
-    engine = _file_engine(tmp_path / "retry-start-accepted-root-drift.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-start-accepted-root-drift.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -560,9 +556,8 @@ def test_retry_start_rejects_missing_predecessor_triage_in_graph_and_service(
     tmp_path: Path,
 ) -> None:
     """A planned retry cannot start after its source triage is removed."""
-    engine = _file_engine(tmp_path / "retry-start-missing-triage.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-start-missing-triage.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     retry_request = _positioned_retry_request(
@@ -653,9 +648,8 @@ def test_fresh_retry_start_position_blocks_stored_contract_mismatch(
     tmp_path: Path,
 ) -> None:
     """A planned retry cannot start when its persisted contract no longer matches."""
-    engine = _file_engine(tmp_path / "retry-start-contract-mismatch.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-start-contract-mismatch.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -751,9 +745,8 @@ def test_corrupted_original_contract_fails_closed_before_retry_start(
     drift: str,
 ) -> None:
     """Historical Task/plan/decision corruption remains rejected by fact loading."""
-    engine = _file_engine(tmp_path / f"retry-corrupt-original-{drift}.sqlite")
-    domain, project_id, sprint_id, _story_id, task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, task_id, _review = (
+        completed_sprint_file(tmp_path / f"retry-corrupt-original-{drift}.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -787,9 +780,8 @@ def test_distinct_retry_keys_from_one_preview_create_one_attempt(
     """The Project write lock and preview recheck admit one of two racing retries."""
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-    engine = _file_engine(tmp_path / "retry-distinct-key-race.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-distinct-key-race.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -846,9 +838,8 @@ def test_retry_start_failure_after_flush_rolls_back_start_rows_and_receipt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A post-service start failure restores the planned retry and all prior rows."""
-    engine = _file_engine(tmp_path / "retry-start-domain-rollback.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-start-domain-rollback.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     retry_request = _positioned_retry_request(
@@ -1003,9 +994,8 @@ def test_retry_failure_after_progress_rolls_back_receipt_and_marker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A post-progress exception rolls back every retry row and receipt."""
-    engine = _file_engine(tmp_path / "retry-domain-rollback.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-domain-rollback.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -1095,9 +1085,8 @@ def test_retry_failure_after_progress_rolls_back_receipt_and_marker(
 
 def test_retry_success_clears_only_its_receipt_marker(tmp_path: Path) -> None:
     """Successful retry leaves session marker state clean for the next receipt."""
-    engine = _file_engine(tmp_path / "retry-marker-cleanup.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-marker-cleanup.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -1132,9 +1121,8 @@ def test_retry_success_clears_only_its_receipt_marker(tmp_path: Path) -> None:
 
 def test_retry_blocks_direct_planning_and_dependency_writers(tmp_path: Path) -> None:
     """Direct writers cannot bypass a planned retry's delivery ownership."""
-    engine = _file_engine(tmp_path / "retry-direct-writers.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-direct-writers.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -1219,9 +1207,8 @@ def test_dependency_lifecycle_lock_covers_every_unresolved_retry_state(
     tmp_path: Path,
 ) -> None:
     """Planning stays locked for planned, active, and untriaged completed retries."""
-    engine = _file_engine(tmp_path / "retry-dependency-lock.sqlite")
-    domain, project_id, _sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, _sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-dependency-lock.sqlite")
     )
     # The original Sprint still needs triage for the fixture. Isolate the retry
     # predicate by replacing its validated facts with a terminally triaged copy.
@@ -1310,9 +1297,8 @@ def test_retry_request_requires_nonblank_accountability(field: str, value: str) 
 
 def test_retry_start_rechecks_live_selected_requirements(tmp_path: Path) -> None:
     """A changed selected requirement must not start an already planned retry."""
-    engine = _file_engine(tmp_path / "retry-live-start.sqlite")
-    domain, project_id, sprint_id, story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-live-start.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -1375,9 +1361,8 @@ def test_preview_reads_descriptive_persisted_repository_provenance(
     tmp_path: Path,
 ) -> None:
     """Preview ignores a dirty caller identity-map binding without flushing it."""
-    engine = _file_engine(tmp_path / "retry-repository-preview.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-repository-preview.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -1489,9 +1474,8 @@ def test_retry_create_rechecks_live_transitive_source_dependencies(
 
 def test_generation_guard_classifies_canonical_plan_output(tmp_path: Path) -> None:
     """A plan-generation success is linked only through its canonical output."""
-    engine = _file_engine(tmp_path / "retry-generation-guard.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-generation-guard.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     now = datetime(2026, 9, 9, tzinfo=UTC)
@@ -1567,9 +1551,8 @@ def test_pending_receipts_are_typed_guard_facts_and_own_marker_is_exact(
     tmp_path: Path,
 ) -> None:
     """Only a canonical own pending receipt is omitted from retry guard facts."""
-    engine = _file_engine(tmp_path / "retry-pending-receipt.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-pending-receipt.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     now = datetime(2026, 9, 9, tzinfo=UTC)
@@ -1642,9 +1625,8 @@ def test_parseable_tampered_receipt_is_malformed_only_for_its_project(
     tmp_path: Path,
 ) -> None:
     """A known Project owner confines malformed pending receipt blocking."""
-    engine = _file_engine(tmp_path / "retry-malformed-receipt-owner.sqlite")
-    domain, first_project_id, first_sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, first_project_id, first_sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-malformed-receipt-owner.sqlite")
     )
     _triage_execution_sprint(
         domain, project_id=first_project_id, sprint_id=first_sprint_id
@@ -1695,9 +1677,8 @@ def test_positioned_retry_rejects_guard_drift_without_undoing_it(
     drift: str,
 ) -> None:
     """A stale positioned retry preserves each injected guard-state change."""
-    engine = _file_engine(tmp_path / f"retry-positioned-{drift}.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / f"retry-positioned-{drift}.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -2038,9 +2019,8 @@ def test_ambiguous_later_sprint_lifecycle_timestamp_fails_closed(
 
 def test_retry_preview_hash_changes_for_valid_triage_correction(tmp_path: Path) -> None:
     """A valid terminal-evidence correction requires a fresh retry preview."""
-    engine = _file_engine(tmp_path / "retry-triage-preview.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-triage-preview.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -2101,9 +2081,8 @@ def test_retry_generation_guards_only_block_relevant_unresolved_work(
     expected_code: str | None,
 ) -> None:
     """Only current or competing guard provenance can block the exact retry."""
-    engine = _file_engine(tmp_path / f"retry-generation-{kind}-{later}.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / f"retry-generation-{kind}-{later}.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -2399,9 +2378,8 @@ def test_current_provider_generation_requires_canonical_recovery(
     instance_key: str,
 ) -> None:
     """Current provider failures block retry until exact canonical recovery."""
-    engine = _file_engine(tmp_path / "retry-provider-generation.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-provider-generation.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -2500,9 +2478,8 @@ def test_current_vision_or_goal_provider_generation_in_flight_blocks_retry(
     instance_key: str,
 ) -> None:
     """In-flight reachable provider work remains a retry blocker."""
-    engine = _file_engine(tmp_path / f"retry-provider-in-flight-{node_id}.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / f"retry-provider-in-flight-{node_id}.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -2545,9 +2522,8 @@ def test_retry_forged_late_success_cannot_recover_the_completed_source_plan(
     tmp_path: Path,
 ) -> None:
     """A late output naming the completed source remains competing provenance."""
-    engine = _file_engine(tmp_path / "retry-generation-recovery.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-generation-recovery.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -2635,9 +2611,8 @@ def test_retry_progress_write_failure_rolls_back_the_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Failure after attempt insertion leaves no partial retry state behind."""
-    engine = _file_engine(tmp_path / "retry-progress-rollback.sqlite")
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    engine, domain, project_id, sprint_id, _story_id, _task_id, _review = (
+        completed_sprint_file(tmp_path / "retry-progress-rollback.sqlite")
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
