@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from http import HTTPStatus
 from typing import TYPE_CHECKING
@@ -23,6 +23,7 @@ from models.provider_audit_indexes import (
     provider_invalid_predicate,
 )
 from models.workflow import WorkflowNodeAttempt, WorkflowNodeAttemptOutcome
+from repositories.workflow import WorkflowFactLoadError
 from services.contracts.provider_activity import (
     ProviderActivitySnapshot,
     ProviderCallActivity,
@@ -42,6 +43,7 @@ from workflow.attempt_ownership import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import datetime
 
     from sqlalchemy.engine import Connection, Engine
@@ -229,7 +231,12 @@ class ProviderAttemptAuditRepository:
             raise ProviderAuditError from None
 
     def activity(
-        self, *, project_id: int, idempotency_key: str, evaluated_at: datetime
+        self,
+        *,
+        project_id: int,
+        idempotency_key: str,
+        evaluated_at: datetime,
+        is_current: Callable[[Session, WorkflowNodeAttempt, datetime], bool],
     ) -> ProviderActivitySnapshot | None:
         """Read an action's bounded audit and authority facts in one short snapshot."""
         if self._engine.dialect.name != "sqlite":
@@ -243,17 +250,23 @@ class ProviderAttemptAuditRepository:
                 evidence = self._activity_evidence(
                     session, project_id, idempotency_key, evaluated_at
                 )
-            # Validate the event payloads only after releasing the read lock.
-            if evidence is None:
-                return ProviderActivitySnapshot(project_id=project_id)
+                if evidence is None:
+                    return ProviderActivitySnapshot(project_id=project_id)
+                calls = _project_calls(evidence, evaluated_at)
+                if any(
+                    call.state in {"sending", "retry_scheduled"} for call in calls
+                ) and not is_current(session, evidence.attempt, evaluated_at):
+                    calls = _project_calls(
+                        replace(evidence, owner_acquired_at=None), evaluated_at
+                    )
             return ProviderActivitySnapshot(
                 project_id=project_id,
                 settled=evidence.settled,
-                calls=_project_calls(evidence, evaluated_at),
+                calls=calls,
             )
         except SQLAlchemyError:
             raise ProviderAuditError from None
-        except (ValidationError, ValueError, TypeError):
+        except (ValidationError, ValueError, TypeError, WorkflowFactLoadError):
             return ProviderActivitySnapshot(
                 project_id=project_id, calls=(ProviderCallActivity(),)
             )
@@ -327,21 +340,7 @@ def _live_owner_acquired_at(
         owner.expires_at
     ):
         return None
-    latest = session.exec(
-        select(col(WorkflowNodeAttempt.workflow_node_attempt_id))
-        .where(
-            col(WorkflowNodeAttempt.project_id) == attempt.project_id,
-            col(WorkflowNodeAttempt.node_id) == attempt.node_id,
-            col(WorkflowNodeAttempt.instance_key) == attempt.instance_key,
-        )
-        .order_by(col(WorkflowNodeAttempt.workflow_node_attempt_id).desc())
-        .limit(1)
-    ).first()
-    return (
-        as_utc(owner.acquired_at)
-        if latest == attempt.workflow_node_attempt_id
-        else None
-    )
+    return as_utc(owner.acquired_at)
 
 
 def _project_calls(

@@ -783,6 +783,7 @@ def test_story_input_builds_feedback_context_from_host_canonical_prior_artifact(
     )
     session = Mock(spec=Session)
     session.get.return_value = prior
+    session.exec.return_value.first.return_value = None  # No delivered Story.
     session.exec.return_value.one_or_none.return_value = StoryArtifactDecision(
         project_id=3,
         story_artifact_id=7,

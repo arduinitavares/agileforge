@@ -125,6 +125,7 @@ from workflow.definitions.planning import (
     candidate_set_fingerprint,
     story_dependency_source_fingerprint,
 )
+from workflow.definitions.product_goal import lifecycle_is_quiescent
 from workflow.definitions.root import project_graph
 from workflow.domain import WorkflowDomain
 from workflow.execution_integrity import (
@@ -893,6 +894,67 @@ def test_completed_sprints_lock_single_and_mixed_story_sets_across_projections(
         assert result.error is not None
         assert result.error.code.value == reason
     assert _project_business_rows(engine, scenario.project_id) == before
+
+
+def test_locked_pending_correction_keeps_undelivered_sibling_plannable(
+    engine: Engine,
+) -> None:
+    """Keep the draft and completed work immutable while planning the sibling."""
+    scenario = _seed(engine)
+    project_id = scenario.project_id
+    with Session(engine) as session:
+        mixed = _draft(session, scenario.artifact_ids[0], item_count=2)
+        delivered, sibling = _decide(session, mixed)
+        assert mixed.story_artifact_id is not None
+        source_id = mixed.story_artifact_id
+        session.commit()
+    pending_id, _ = _record_replacement_through_workflow(
+        engine, project_id, source_id, "pending-mixed"
+    )
+    assert not lifecycle_is_quiescent(_snapshot(engine, scenario))
+    _complete_fixture_story_sprint(engine, scenario, delivered)
+    _edge(engine, scenario, sibling, delivered)
+    select_for_sprint(engine, sibling)
+    before = _snapshot(engine, scenario)
+    domain = _domain(engine)
+    assert lifecycle_is_quiescent(before)
+    assert not _story(before, sibling).sprint_candidate
+    assert (
+        planning_decision(
+            domain.position(project_id), "planning.sprint.plan"
+        ).reason_code
+        == "STORY_DEPENDENCIES_UNREVIEWED"
+    )
+    apply_current_dependencies(
+        engine, domain, project_id, idempotency_key="review-sibling"
+    )
+    plan = planning_decision(domain.position(project_id), "planning.sprint.plan")
+    assert plan.category is NodeCategory.AVAILABLE
+    assert plan.reason_code == "NEXT_SPRINT_PLANNING_REQUIRED"
+    fit = AgileForgeApplication(workflow_domain=domain).sprint_capacity_fit(
+        project_id=project_id, max_story_points=3
+    )
+    preview = fit["data"]
+    assert isinstance(preview, dict)
+    assert preview["status"] == "within_capacity", preview
+    retained = preview["recommended"]
+    assert isinstance(retained, list)
+    assert [row["story_id"] for row in retained if isinstance(row, dict)] == [sibling]
+    after = _snapshot(engine, scenario)
+    assert _completed_history(after) == _completed_history(before)
+    assert any(
+        artifact.artifact_type == "story"
+        and artifact.artifact_id == pending_id
+        and artifact.status == "pending_review"
+        for artifact in after.planning_artifacts
+    )
+    assert [story.story_id for story in after.stories if story.sprint_candidate] == [
+        sibling
+    ]
+    _record_replacement_through_workflow(
+        engine, project_id, scenario.artifact_ids[1], "unrelated-correction"
+    )
+    assert not lifecycle_is_quiescent(_snapshot(engine, scenario))
 
 
 def test_pending_correction_cannot_be_accepted_after_delivery(

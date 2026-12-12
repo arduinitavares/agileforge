@@ -56,6 +56,9 @@ artifact ancestry, including feedback or rejected intermediate drafts.
 Replacement is unavailable when any Story it would displace belongs to a
 completed Sprint. This also prevents acceptance of a replacement drafted
 before delivery. Changes to delivered work require a new Backlog item.
+An undeliverable replacement draft remains in history without blocking the
+next Sprint, Product Goal resolution, or a Specification amendment. Eligible
+undelivered siblings remain selectable with the usual dependency checks.
 Accepted Story and Sprint histories remain readable, including successors
 accepted before this rule.
 

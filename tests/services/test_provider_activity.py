@@ -19,12 +19,22 @@ from models.enums import WorkflowEventType
 from models.events import WorkflowEvent
 from models.workflow import WorkflowNodeAttemptOwnership
 from repositories.provider_attempts import ProviderAttemptAuditRepository
+from repositories.workflow import WorkflowFactRepository
 from services.application import AgileForgeApplication
 from services.contracts.provider_retry import (
     ProviderRetryConfig,
     ProviderTryAuditRecord,
 )
 from tests.adapters.test_provider_retry_audit import _finish, _start
+from tests.workflow.planning_fixtures import (
+    record_and_accept_roadmap,
+    record_and_accept_story,
+    seed_accepted_backlog,
+)
+from tests.workflow.test_agentic_node_lifecycle import (
+    CatalogRecipeRegistry,
+    MutableClock,
+)
 from tests.workflow.test_attempt_ownership import (
     EVALUATED_AT,
     LEASE_SECONDS,
@@ -34,13 +44,13 @@ from tests.workflow.test_attempt_ownership import (
     _system,
 )
 from workflow.attempt_ownership import bind_attempt_ownership
+from workflow.definitions.planning import planning_graph
+from workflow.domain import WorkflowDomain
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
-    from tests.workflow.test_agentic_node_lifecycle import MutableClock
     from workflow.attempt_ownership import AttemptOwnershipGuard
-    from workflow.domain import WorkflowDomain
 
 _KEY = "owned-start"
 _CANARY = "private-canary-from-event"
@@ -94,6 +104,105 @@ def activity(engine: Engine) -> _ActivitySystem:
         guard,
         request.target_instance_key,
     )
+
+
+def test_parallel_story_commit_ends_live_send_and_backoff_authority(
+    engine: Engine,
+) -> None:
+    """A different Story's commit invalidates the still-owned provider action."""
+    requirements = ("Generate the first Story", "Generate the second Story")
+    project_id = seed_accepted_backlog(engine, requirements=requirements)
+    graph = planning_graph()
+    clock = MutableClock(EVALUATED_AT)
+    domain = WorkflowDomain(
+        engine=engine,
+        graph=graph,
+        clock=clock,
+        adk_recipe_registry=CatalogRecipeRegistry(graph.agentic_node_ids),
+    )
+    record_and_accept_roadmap(domain, project_id, requirements=requirements)
+    node = "planning.story.generate"
+    request = _start_request(
+        domain,
+        project_id,
+        node,
+        instance_key="backlog_item:PBI-000001",
+        idempotency_key=_KEY,
+    )
+    started = domain.transition(request)
+    assert started.ok, started
+    attempt_id = started.output["attempt_id"]
+    fingerprint = started.output["attempt_fingerprint"]
+    assert isinstance(attempt_id, int)
+    assert isinstance(fingerprint, str)
+    guard = domain.claim_provider_attempt(
+        project_id=project_id, attempt_id=attempt_id, attempt_fingerprint=fingerprint
+    )
+    app = AgileForgeApplication(workflow_domain=domain)
+    audit = ProviderAttemptAuditRepository(engine)
+    system = _ActivitySystem(
+        domain, app, clock, audit, guard, request.target_instance_key
+    )
+    audit.append_started(system.start(node_id=node))
+    waiting = system.start(call_id="backoff", node_id=node)
+    audit.append_started(waiting)
+    audit.append_finished(
+        _finish(
+            waiting,
+            disposition="retry_scheduled",
+            termination_reason=None,
+            selected_delay_seconds=_RETRY_DELAY_SECONDS,
+            next_eligible_retry_at=EVALUATED_AT + timedelta(seconds=5),
+        )
+    )
+    clock.now_value += timedelta(seconds=2)
+    before = app.provider_activity(project_id=project_id, idempotency_key=_KEY)
+    assert before is not None
+    assert [call.state for call in before.calls] == ["sending", "retry_scheduled"]
+    record_and_accept_story(
+        engine,
+        domain,
+        project_id,
+        requirement=requirements[1],
+        backlog_item_id="PBI-000002",
+        spec_item_id="REQ.planning-2",
+    )
+    after = app.provider_activity(project_id=project_id, idempotency_key=_KEY)
+    assert after is not None
+    assert not after.settled
+    assert [call.state for call in after.calls] == ["unknown", "unknown"]
+
+
+def test_idle_and_terminal_polls_skip_workflow_fact_loading(
+    activity: _ActivitySystem, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A projection with no live calls must not load the entire Project."""
+
+    def unexpected_load(*_args: object, **_kwargs: object) -> None:
+        message = "Inactive calls must not load the full Project."
+        raise AssertionError(message)
+
+    monkeypatch.setattr(WorkflowFactRepository, "load", unexpected_load)
+    project_id = activity.guard.project_id
+    idle = activity.app.provider_activity(project_id=project_id, idempotency_key=_KEY)
+    assert idle is not None
+    assert not idle.calls
+    first = activity.start()
+    activity.audit.append_started(first)
+    activity.audit.append_finished(
+        _finish(
+            first,
+            disposition="success",
+            termination_reason=None,
+            http_status=None,
+            retry_classification=None,
+        )
+    )
+    terminal = activity.app.provider_activity(
+        project_id=project_id, idempotency_key=_KEY
+    )
+    assert terminal is not None
+    assert terminal.calls[0].state == "terminal"
 
 
 def test_activity_tracks_send_schedule_next_send_and_success(

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime  # noqa: TC003 - Pydantic field type
-from typing import Literal
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict
 
@@ -37,3 +37,14 @@ class ProviderActivitySnapshot(BaseModel):
     project_id: int
     settled: bool = False
     calls: tuple[ProviderCallActivity, ...] = ()
+
+
+@runtime_checkable
+class ProviderActivityReader(Protocol):
+    """Read committed display facts without running or renewing an attempt."""
+
+    def provider_activity(
+        self, *, project_id: int, idempotency_key: str
+    ) -> ProviderActivitySnapshot | None:
+        """Return a point-in-time snapshot for the action."""
+        ...

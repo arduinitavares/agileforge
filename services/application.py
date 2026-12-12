@@ -51,7 +51,6 @@ from models.workflow import (
     StoryArtifactDecision,
     WorkflowTransitionReceipt,
 )
-from repositories.provider_attempts import ProviderAttemptAuditRepository
 from repositories.workflow import WorkflowFactLoadError, WorkflowFactRepository
 from services.agent_workbench.story_phase import (
     StoryReplacementDeliveredError,
@@ -64,6 +63,8 @@ from services.contracts.backlog import (
     BacklogOutput,
 )
 from services.contracts.product_goal import ProductGoalInterviewInput
+from services.contracts.provider_activity import ProviderActivityReader
+from services.contracts.provider_retry import ProviderAuditError
 from services.contracts.roadmap import RoadmapBuilderInput, RoadmapBuilderOutput
 from services.contracts.sprint import (
     SprintPlannerInput,
@@ -177,9 +178,9 @@ from workflow.contracts import (
 )
 from workflow.definitions.planning import (
     candidate_set_fingerprint,
-    dependency_review_lifecycle_locked,
     readiness_fingerprint,
     selected_scope_stories,
+    sprint_capacity_fit_locked,
     sprint_planning_candidates,
     story_dependency_source_fingerprint,
 )
@@ -2605,10 +2606,10 @@ class AgileForgeApplication:
         self, *, project_id: int, idempotency_key: str
     ) -> ProviderActivitySnapshot | None:
         """Return operator-safe activity for one exact Project action."""
-        return ProviderAttemptAuditRepository(self._engine()).activity(
-            project_id=project_id,
-            idempotency_key=idempotency_key,
-            evaluated_at=self.dashboard_evaluation_time(),
+        if not isinstance(self._workflow_domain, ProviderActivityReader):
+            raise ProviderAuditError
+        return self._workflow_domain.provider_activity(
+            project_id=project_id, idempotency_key=idempotency_key
         )
 
     def position_from_snapshot(
@@ -6157,10 +6158,10 @@ def _build_sprint_capacity_fit(
     session: Session, *, project_id: int, max_story_points: int
 ) -> tuple[SprintCapacityFitPreview, tuple[StoryFact, ...]]:
     snapshot = WorkflowFactRepository(session).load(project_id)
-    if dependency_review_lifecycle_locked(snapshot):
+    if sprint_capacity_fit_locked(snapshot):
         raise SprintSelectionError(
             code="SPRINT_SELECTION_LIFECYCLE_LOCKED",
-            message="Sprint selection is locked by the current Sprint lifecycle.",
+            message="The current Sprint or Sprint Plan requires its existing scope.",
         )
     candidates = sprint_planning_candidates(snapshot)
     if isinstance(candidates, RuleEvaluation):
@@ -6317,11 +6318,15 @@ def _sprint_selection_rows(
     rows: list[dict[str, Any]] = []
     for candidate in candidates:
         story = stories_by_id[candidate.story_id]
+        blocked_by_ids = sorted(set(prerequisites[candidate.story_id]) & candidate_ids)
+        ordering_blockers = {
+            f"PREREQUISITE_STORY_{story_id}_INCOMPLETE" for story_id in blocked_by_ids
+        }
         if (
             story.project_id != project_id
             or story.is_superseded
             or not candidate.content_accepted
-            or candidate.readiness_blockers
+            or set(candidate.readiness_blockers) - ordering_blockers
             or story.source_story_artifact_id != candidate.source_story_artifact_id
             or story.source_story_artifact_fingerprint
             != candidate.source_story_artifact_fingerprint
@@ -6340,10 +6345,6 @@ def _sprint_selection_rows(
             )
             raise ValueError(message)
         priority = _sprint_story_priority(story)
-        prerequisite_ids = sorted(set(prerequisites[candidate.story_id]))
-        blocked_by_ids = [
-            story_id for story_id in prerequisite_ids if story_id in candidate_ids
-        ]
         artifact = artifacts_by_id.get(candidate.source_story_artifact_id)
         output = outputs_by_artifact_id.get(candidate.source_story_artifact_id)
         if artifact is None or output is None:

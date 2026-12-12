@@ -9,6 +9,7 @@ from workflow.contracts import FactReference, InputField, RecommendationKind
 from workflow.definitions.vision import select_vision_interview_state
 from workflow.execution_scope import retry_blocks_planning
 from workflow.graph import AgenticExecutionSpec, NodeSpec, RuleCategory, RuleEvaluation
+from workflow.planning_integrity import delivered_story_units
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -157,8 +158,14 @@ def lifecycle_is_quiescent(snapshot: WorkflowFactSnapshot) -> bool:
         artifact.status == "pending_review" for artifact in snapshot.phase_artifacts
     ):
         return False
+    delivered = delivered_story_units(snapshot)
     if any(
         artifact.status == "pending_review"
+        and not (
+            artifact.artifact_type == "story"
+            and artifact.supersedes_artifact_id is not None
+            and (artifact.backlog_artifact_id, artifact.backlog_item_id) in delivered
+        )
         and not (
             artifact.artifact_type == "sprint_plan"
             and artifact.sprint_plan_stream_id in retired_streams

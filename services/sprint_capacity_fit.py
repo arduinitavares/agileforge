@@ -1,9 +1,9 @@
-"""Typed Sprint capacity proposals and receipt-backed batch deferrals."""
+"""Typed Sprint capacity proposals and receipt-backed selection decisions."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import Field, ValidationError, model_validator
 from sqlmodel import Session, col, select
@@ -19,6 +19,9 @@ from services.story_sprint_selection import (
 )
 from workflow.contracts import FrozenModel, JsonObject
 from workflow.fingerprints import canonical_hash, canonical_json
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _FIT_KIND = "apply_sprint_capacity_fit"
 _RATIONALE = "Operator applied the reviewed Sprint capacity fit."
@@ -67,18 +70,38 @@ class SprintCapacityFitPreview(FrozenModel):
 class _SprintCapacityFitReceipt(FrozenModel):
     preview: SprintCapacityFitPreview
     previous_state_fingerprints: tuple[Sha256Fingerprint, ...]
+    retained_state_fingerprints: tuple[Sha256Fingerprint, ...] = ()
 
     @model_validator(mode="after")
-    def validate_deferrals(self) -> Self:
+    def validate_selection(self) -> Self:
         if (
             self.preview.status != "fit"
             or not self.preview.recommended
             or not self.preview.deferred
             or len(self.preview.deferred) != len(self.previous_state_fingerprints)
+            or (
+                "retained_state_fingerprints" in self.model_fields_set
+                and len(self.preview.recommended)
+                != len(self.retained_state_fingerprints)
+            )
         ):
-            message = "Stored Sprint capacity fit has incomplete deferrals."
+            message = "Stored Sprint capacity fit has incomplete selection decisions."
             raise ValueError(message)
         return self
+
+    def selections(
+        self, request: SprintCapacityFitRequest
+    ) -> Iterator[StorySprintSelectionRequest]:
+        """Replay earlier deferral-only receipts without inventing Keep events."""
+        for story, previous in zip(
+            self.preview.deferred, self.previous_state_fingerprints, strict=True
+        ):
+            yield _selection_request(request, story.story_id, previous, "defer")
+        if self.retained_state_fingerprints:
+            for story, previous in zip(
+                self.preview.recommended, self.retained_state_fingerprints, strict=True
+            ):
+                yield _selection_request(request, story.story_id, previous, "retain")
 
 
 def _receipt(
@@ -92,14 +115,17 @@ def _receipt(
     ).one_or_none()
 
 
-def _deferral_request(
-    request: SprintCapacityFitRequest, *, story_id: int, state_fingerprint: str
+def _selection_request(
+    request: SprintCapacityFitRequest,
+    story_id: int,
+    state_fingerprint: str,
+    intent: Literal["defer", "retain"],
 ) -> StorySprintSelectionRequest:
     key = canonical_hash((request.idempotency_key, story_id))
     return StorySprintSelectionRequest(
         project_id=request.project_id,
         story_id=story_id,
-        intent="defer",
+        intent=intent,
         expected_state_fingerprint=state_fingerprint,
         rationale=_RATIONALE,
         idempotency_key=f"capacity-fit:{key}",
@@ -137,29 +163,25 @@ def replay_sprint_capacity_fit(
         raise StorySprintSelectionIntegrityError(message) from error
     preview = result.preview
     if (
-        canonical_json(result.model_dump(mode="json")) != receipt.result_json
+        canonical_json(result.model_dump(mode="json", exclude_unset=True))
+        != receipt.result_json
         or preview.project_id != request.project_id
         or preview.max_story_points != request.max_story_points
         or preview.fingerprint != request.expected_fingerprint
     ):
         message = "Stored Sprint capacity fit result does not match replay input."
         raise StorySprintSelectionIntegrityError(message)
-    for story, previous in zip(
-        preview.deferred, result.previous_state_fingerprints, strict=True
-    ):
-        deferral = _deferral_request(
-            request, story_id=story.story_id, state_fingerprint=previous
-        )
+    for selection in result.selections(request):
         child = _receipt(
             session,
             request_kind="apply_story_sprint_selection",
-            key=deferral.idempotency_key,
+            key=selection.idempotency_key,
         )
         if child is None:
-            message = "Stored Sprint capacity fit deferral receipt is missing."
+            message = "Stored Sprint capacity fit selection receipt is missing."
             raise StorySprintSelectionIntegrityError(message)
         require_story_sprint_selection_receipt_result_in_session(
-            session, request=deferral, receipt=child
+            session, request=selection, receipt=child
         )
     return preview
 
@@ -171,28 +193,28 @@ def record_sprint_capacity_fit(
     preview: SprintCapacityFitPreview,
     selection_fingerprints: dict[int, str],
 ) -> None:
-    """Append all deferrals and the batch receipt in the writer's transaction."""
+    """Append the exact Keep and Defer decisions in the writer's transaction."""
     started_at = datetime.now(tz=UTC)
-    previous = tuple(
-        selection_fingerprints[story.story_id] for story in preview.deferred
+    result = _SprintCapacityFitReceipt(
+        preview=preview,
+        previous_state_fingerprints=tuple(
+            selection_fingerprints[story.story_id] for story in preview.deferred
+        ),
+        retained_state_fingerprints=tuple(
+            selection_fingerprints[story.story_id] for story in preview.recommended
+        ),
     )
-    for story, state_fingerprint in zip(preview.deferred, previous, strict=True):
-        deferral = _deferral_request(
-            request, story_id=story.story_id, state_fingerprint=state_fingerprint
-        )
+    for selection in result.selections(request):
         if _receipt(
             session,
             request_kind="apply_story_sprint_selection",
-            key=deferral.idempotency_key,
+            key=selection.idempotency_key,
         ):
             raise StorySprintSelectionMutationError(
                 code="IDEMPOTENCY_CONFLICT",
-                message="A capacity-fit deferral key was already used.",
+                message="A capacity-fit selection key was already used.",
             )
-        apply_story_sprint_selection_with_receipt_in_session(session, deferral)
-    result = _SprintCapacityFitReceipt(
-        preview=preview, previous_state_fingerprints=previous
-    )
+        apply_story_sprint_selection_with_receipt_in_session(session, selection)
     payload = request.model_dump(mode="json")
     session.add(
         WorkflowTransitionReceipt(

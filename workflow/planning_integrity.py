@@ -27,6 +27,27 @@ if TYPE_CHECKING:
     )
 
 
+def delivered_story_units(
+    snapshot: WorkflowFactSnapshot,
+) -> set[tuple[int | None, str | None]]:
+    """Find live rows that acceptance would replace in each exact Story chain."""
+    completed_sprints = {
+        sprint.sprint_id for sprint in snapshot.sprints if sprint.status == "completed"
+    }
+    delivered_artifacts = {
+        story.source_story_artifact_id
+        for story in snapshot.stories
+        if not story.is_superseded and completed_sprints.intersection(story.sprint_ids)
+    }
+    return {
+        (artifact.backlog_artifact_id, artifact.backlog_item_id)
+        for artifact in snapshot.planning_artifacts
+        if artifact.artifact_type == "story"
+        and artifact.status in {"accepted", "superseded"}
+        and artifact.artifact_id in delivered_artifacts
+    }
+
+
 def dependency_edge_payload(edge: StoryDependencyReviewEdgeFact) -> JsonObject:
     """Return one canonical dependency edge payload."""
     return {

@@ -174,3 +174,31 @@ test('local mutations do not poll provider activity', async () => {
     await action;
     assert.equal(h.requests.length, 1);
 });
+
+test('capacity reads neither claim nor interrupt a pending provider action', async () => {
+    const h = harness();
+    const action = h.run("postAction({ endpoint: 'sprint/generate' })");
+    const key = JSON.parse(h.requests[0].options.body).idempotency_key;
+    h.tick();
+    const progress = h.requests[1];
+    assert.equal(progress.options.headers['X-AgileForge-Activity-Key'], key);
+
+    const preview = h.run(`refreshSprintCapacityFit({
+        dataset: {}, isConnected: true,
+        querySelector: (selector) => selector.includes('max_story_points') ? { value: '3' } : {},
+    })`);
+    const read = h.requests[2];
+    assert.equal(read.url, '/api/projects/7/sprint/capacity-fit?max_story_points=3');
+    assert.equal(read.options.headers?.['X-AgileForge-Activity-Key'], undefined);
+    read.respond({ project_id: 7, max_story_points: 3, status: 'within_capacity', selected_story_points: 3 });
+    await preview;
+    assert.equal(progress.options.signal.aborted, false);
+    assert.equal(h.timers.size, 0);
+    progress.respond(snapshot([call('sending')]));
+    await nextTurn();
+    assert.equal(h.panel.textContent, 'Attempt 1 of 3 · Waiting for provider.');
+    h.requests[0].respond({});
+    await action;
+    assert.equal(h.timers.size, 0);
+    assert.equal(h.panel.hidden, true);
+});

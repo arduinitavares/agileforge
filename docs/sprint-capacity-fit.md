@@ -7,11 +7,15 @@ Backlog priority order. Each Story and its unmet prerequisites must fit together
 and shared prerequisites count once. A completed prerequisite outside the
 selection can satisfy a dependency without using capacity.
 
-Choose **Apply capacity fit** to defer the displayed Stories in one action.
+Choose **Apply capacity fit** to record the displayed Keep and Defer decisions
+in one action. Each retained Story gets a fresh selection identity. Even if the
+resulting set matches a previously reviewed selection, confirm its dependencies
+again before generating a Sprint Plan. Earlier reviews remain in the history.
 You can dismiss the proposal, enter a different capacity, or adjust the Story
 selection yourself. If the evidence changed or no dependency-safe selection
-fits, the dashboard explains why. After applying, confirm dependencies for
-the updated selection before generating and reviewing the Sprint Plan.
+fits, the dashboard explains why. An open Sprint Plan keeps its existing scope
+through review, feedback, and revision. A fit previewed before a draft was
+created can no longer be applied to that draft.
 
 In a Linux development checkout, preview the same fit with the CLI:
 

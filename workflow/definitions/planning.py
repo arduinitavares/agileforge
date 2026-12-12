@@ -41,6 +41,7 @@ from workflow.planning_integrity import (
     active_dependency_review_edges,
     current_dependency_closure,
     current_task_content_fingerprint,
+    delivered_story_units,
     dependency_edges_have_cycle,
     dependency_review_fingerprint,
     historical_dependency_edges,
@@ -517,27 +518,6 @@ def _current_backlog_items(
     )
 
 
-def _delivered_story_units(
-    snapshot: WorkflowFactSnapshot,
-) -> set[tuple[int | None, str | None]]:
-    """Find live rows that acceptance would replace in each exact Story chain."""
-    completed_sprints = {
-        sprint.sprint_id for sprint in snapshot.sprints if sprint.status == "completed"
-    }
-    delivered_artifacts = {
-        story.source_story_artifact_id
-        for story in snapshot.stories
-        if not story.is_superseded and completed_sprints.intersection(story.sprint_ids)
-    }
-    return {
-        (artifact.backlog_artifact_id, artifact.backlog_item_id)
-        for artifact in snapshot.planning_artifacts
-        if artifact.artifact_type == "story"
-        and artifact.status in {"accepted", "superseded"}
-        and artifact.artifact_id in delivered_artifacts
-    }
-
-
 def _story_delivery_lock_evaluation(
     artifact: PlanningArtifactFact, *, instance_key: str
 ) -> RuleEvaluation:
@@ -567,7 +547,7 @@ def _story_generate_rule(  # noqa: C901
     backlog_items = _current_backlog_items(snapshot)
     if not backlog_items:
         return (RuleEvaluation(RuleCategory.INVALID, "BACKLOG_ITEMS_MISSING"),)
-    delivered_units = _delivered_story_units(snapshot)
+    delivered_units = delivered_story_units(snapshot)
     evaluations: list[RuleEvaluation] = []
     for backlog_item in backlog_items:
         backlog_item_id = backlog_item.backlog_item_id
@@ -665,7 +645,7 @@ def _story_review_rule(
 ) -> tuple[RuleEvaluation, ...]:
     roadmap, roadmap_conflict = _accepted_current_roadmap(snapshot)
     lineage = _accepted_backlog(snapshot)
-    delivered_units = _delivered_story_units(snapshot)
+    delivered_units = delivered_story_units(snapshot)
     current_item_ids = {
         item.backlog_item_id for item in _current_backlog_items(snapshot)
     }
@@ -1354,6 +1334,15 @@ def _sprint_plan_cycle_head(
     return state.latest
 
 
+def sprint_capacity_fit_locked(snapshot: WorkflowFactSnapshot) -> bool:
+    """Protect the exact scope of a current draft, including pending revisions."""
+    if dependency_review_lifecycle_locked(snapshot):
+        return True
+    state = _artifact_state(snapshot, "sprint_plan")
+    head = _sprint_plan_cycle_head(snapshot, state)
+    return state.conflict or (head is not None and head.status != "accepted")
+
+
 def _existing_sprint_plan_evaluation(
     snapshot: WorkflowFactSnapshot,
     latest: PlanningArtifactFact,
@@ -1965,6 +1954,7 @@ __all__ = [
     "planning_graph",
     "readiness_fingerprint",
     "selected_scope_stories",
+    "sprint_capacity_fit_locked",
     "sprint_planning_candidates",
     "story_dependency_source_fingerprint",
 ]

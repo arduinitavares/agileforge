@@ -432,10 +432,6 @@ class FakeLifecycle:
         if request.method == "GET":
             if suffix == "/dashboard":
                 return self._dashboard_bundle_response()
-            if suffix == "/provider-activity":
-                return _HTTP_OK, self._success(
-                    {"project_id": _PROJECT_ID, "settled": False, "calls": []}
-                )
             return self._get_response(suffix)
         assert request.method == "POST", f"Unexpected method: {request.method}"
         return self._mutate(
@@ -477,7 +473,11 @@ class FakeLifecycle:
         deferred = {
             story["story_id"] for story in cast("list[JsonObject]", preview["deferred"])
         }
-        for story in cast("list[JsonObject]", self.stories):
+        self.dependency_selected_story_ids = [
+            cast("int", story["story_id"])
+            for story in cast("list[JsonObject]", preview["recommended"])
+        ]
+        for story in cast("list[JsonObject]", self.sprint_candidates):
             if story["story_id"] in deferred:
                 story["sprint_selection_state"] = "deferred"
             story["dependency_safe"] = False
@@ -536,6 +536,13 @@ class FakeLifecycle:
             )
         elif suffix == "/position":
             response = _HTTP_OK, self.position_envelope()
+        elif suffix == "/provider-activity":
+            response = (
+                _HTTP_OK,
+                self._success(
+                    {"project_id": _PROJECT_ID, "settled": False, "calls": []}
+                ),
+            )
         elif suffix == "/sprint/status":
             response = self._sprint_status_response()
         else:
@@ -6599,6 +6606,15 @@ def test_sprint_capacity_fit_reviews_deferrals_before_one_atomic_apply(
             sprint_candidate=True,
         )
     fake.sprint_candidates = list(fake.stories)
+    archived = cast("JsonObject", fake.stories[0]) | {
+        "story_id": 103,
+        "source_story_item_id": "US-003",
+        "status": "Done",
+        "is_superseded": True,
+        "sprint_candidate": False,
+    }
+    fake.stories.append(archived)
+    fake.dependency_selected_story_ids = [101, 102]
     fake.capacity_fit_stale = stale
     fingerprint = _fingerprint("e")
     high_rank: JsonObject = {
@@ -6676,6 +6692,7 @@ def test_sprint_capacity_fit_reviews_deferrals_before_one_atomic_apply(
             ).to_have_count(0)
             assert fake.sprint_candidates == []
         assert len(fake.capacity_fit_requests) == 1
+        assert archived["dependency_safe"] is True
         request = fake.capacity_fit_requests[0]
         assert request["expected_fingerprint"] == fingerprint
         assert request["max_story_points"] == 6  # noqa: PLR2004

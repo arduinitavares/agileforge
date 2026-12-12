@@ -30,7 +30,11 @@ and eligible time. A call with an incomplete pair and no current owner is
 unknown. A schedule that has reached its eligible time is also unknown until
 the next try or a terminal finish is observed.
 
-Activity is a short read of the audit, current ownership, and terminal facts.
+Activity reads the audit, current ownership, and terminal facts together.
+Only a potentially live send or scheduled retry requires a check against the
+current Project facts and workflow decision. If another Story commits and
+invalidates the attempt, its pending calls become unknown even before lease
+expiry. Capacity previews do not start provider activity.
 The active owner can renew independently of the attempt's original lease, so
 a long send can stay active beyond that original expiry. The projection
 returns fixed status messages and omits stored provider payload fields.

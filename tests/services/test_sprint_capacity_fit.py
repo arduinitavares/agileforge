@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from http import HTTPStatus
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,18 +18,29 @@ from models.enums import StoryStatus, WorkflowEventType
 from models.events import WorkflowEvent
 from models.workflow import WorkflowTransitionReceipt
 from repositories.workflow import WorkflowFactRepository
+from services.contracts.sprint import SprintPlannerOutput
 from services.story_sprint_selection import StorySprintSelectionRequest
 from tests.services.test_story_sprint_selection import _build_application
 from tests.workflow.planning_fixtures import (
     apply_current_dependencies,
+    planning_decision,
+    planning_guards,
+    planning_output_int,
     record_and_accept_roadmap,
     record_and_accept_story,
     seed_accepted_backlog,
     select_for_sprint,
 )
-from tests.workflow.test_planning_transitions import _domain
+from tests.workflow.test_planning_transitions import _domain, _sprint_plan
+from tests.workflow.test_superseded_story_dependencies import (
+    _edge,
+    _seed,
+    _snapshot,
+)
 from workflow.contracts import NodeCategory
+from workflow.definitions.product_discovery import accepted_current_spec
 from workflow.fingerprints import canonical_hash
+from workflow.requests import DecideSprintPlan, RecordSprintPlan
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
@@ -117,6 +128,191 @@ def _counts(engine: Engine) -> tuple[int, int]:
     return len(events), len(receipts)
 
 
+@pytest.mark.usefixtures("fit_application")
+def test_fit_keeps_reviewed_internal_prerequisite_before_its_dependent(
+    engine: Engine,
+) -> None:
+    """Defer the higher-priority dependent when only its prerequisite fits."""
+    scenario = _seed(engine, count=2)
+    project_id = scenario.project_id
+    dependent, prerequisite = scenario.story_ids
+    _edge(engine, scenario, dependent, prerequisite)
+    for story_id in scenario.story_ids:
+        select_for_sprint(engine, story_id)
+    apply_current_dependencies(
+        engine, _domain(engine), project_id, idempotency_key="review-pair"
+    )
+    client = TestClient(api.app)
+    path = f"/api/projects/{project_id}/sprint/capacity-fit"
+    fit = client.get(path, params={"max_story_points": CAPACITY}).json()["data"]
+    assert fit["status"] == "fit", fit
+    assert [row["story_id"] for row in fit["recommended"]] == [prerequisite]
+    assert [row["story_id"] for row in fit["deferred"]] == [dependent]
+    applied = client.post(
+        path,
+        json={
+            "max_story_points": CAPACITY,
+            "expected_fingerprint": fit["fingerprint"],
+            "actor": "operator",
+            "idempotency_key": "fit-pair",
+        },
+    )
+    assert applied.status_code == HTTPStatus.OK, applied.text
+    assert _state(engine, project_id) == {
+        prerequisite: "selected",
+        dependent: "deferred",
+    }
+
+
+@pytest.mark.usefixtures("fit_application")
+def test_fit_back_to_previously_reviewed_scope_requires_fresh_confirmation(
+    engine: Engine,
+) -> None:
+    """Review A, review A+B, then fit back to A without reusing its review."""
+    scenario = _seed(engine, count=2)
+    project_id = scenario.project_id
+    domain = _domain(engine)
+    first, second = scenario.story_ids
+    for story_id in scenario.story_ids:
+        select_for_sprint(engine, story_id)
+        apply_current_dependencies(
+            engine, domain, project_id, idempotency_key=f"review-through-{story_id}"
+        )
+    reviewed = _snapshot(engine, scenario)
+    prior = reviewed.story_dependency_reviews
+    assert [review.selected_story_ids for review in prior] == [
+        (first,),
+        (first, second),
+    ]
+    client = TestClient(api.app)
+    path = f"/api/projects/{project_id}/sprint/capacity-fit"
+    fit = client.get(path, params={"max_story_points": CAPACITY}).json()["data"]
+    assert [row["story_id"] for row in fit["recommended"]] == [first]
+    body = {
+        "max_story_points": CAPACITY,
+        "expected_fingerprint": fit["fingerprint"],
+        "actor": "operator",
+        "idempotency_key": "fit-back",
+    }
+    assert client.post(path, json=body).status_code == HTTPStatus.OK
+    current = _snapshot(engine, scenario)
+    assert current.story_dependency_reviews == prior
+    assert not any(story.sprint_candidate for story in current.stories)
+    assert (
+        current.stories[0].sprint_selection_event_id
+        != reviewed.stories[0].sprint_selection_event_id
+    )
+    assert (
+        planning_decision(
+            domain.position(project_id), "planning.sprint.plan"
+        ).reason_code
+        == "STORY_DEPENDENCIES_UNREVIEWED"
+    )
+    apply_current_dependencies(
+        engine, domain, project_id, idempotency_key="confirm-fit"
+    )
+    assert client.post(path, json=body).status_code == HTTPStatus.OK
+    confirmed = _snapshot(engine, scenario)
+    assert confirmed.story_dependency_reviews[:-1] == prior
+    assert (
+        confirmed.story_dependency_reviews[-1].source_fingerprint
+        != prior[0].source_fingerprint
+    )
+    assert [
+        story.story_id for story in confirmed.stories if story.sprint_candidate
+    ] == [first]
+
+
+@pytest.mark.usefixtures("fit_application")
+@pytest.mark.parametrize("decision", [None, "feedback", "rejected"])
+def test_open_sprint_draft_blocks_preview_and_previously_reviewed_apply(
+    engine: Engine, decision: Literal["feedback", "rejected"] | None
+) -> None:
+    """A new draft must stay reviewable or revisable even after a stale Apply."""
+    scenario = _seed(engine, count=2)
+    project_id = scenario.project_id
+    domain = _domain(engine)
+    for story_id in scenario.story_ids:
+        select_for_sprint(engine, story_id)
+    apply_current_dependencies(
+        engine, domain, project_id, idempotency_key="review-both"
+    )
+    client = TestClient(api.app)
+    path = f"/api/projects/{project_id}/sprint/capacity-fit"
+    params = {"max_story_points": CAPACITY}
+    fit = client.get(path, params=params).json()["data"]
+    assert fit["status"] == "fit"
+    snapshot = _snapshot(engine, scenario)
+    spec = accepted_current_spec(snapshot)
+    assert spec is not None
+    plan = SprintPlannerOutput.model_validate(
+        {
+            "sprint_goal": "Deliver the two reviewed Stories.",
+            "selected_stories": [
+                item
+                for story in snapshot.stories
+                for item in SprintPlannerOutput.model_validate(
+                    _sprint_plan(story.story_id, spec_item_ids=story.spec_item_ids)
+                ).selected_stories
+            ],
+        }
+    )
+    draft = domain.transition(
+        RecordSprintPlan(
+            **planning_guards(domain.position(project_id), "planning.sprint.plan"),
+            idempotency_key="draft-after-preview",
+            team_name="Capacity team",
+            spec_version_id=spec.spec_version_id,
+            spec_hash=spec.spec_hash,
+            planner_output=plan,
+        )
+    )
+    assert draft.ok, draft
+    if decision:
+        reviewed = domain.transition(
+            DecideSprintPlan(
+                **planning_guards(
+                    domain.position(project_id), "planning.sprint.review"
+                ),
+                idempotency_key="review-draft",
+                sprint_plan_artifact_id=planning_output_int(
+                    draft, "sprint_plan_artifact_id"
+                ),
+                plan_fingerprint=str(draft.output["plan_fingerprint"]),
+                decision=decision,
+                rationale="Keep the reviewed scope and revise the plan.",
+            )
+        )
+        assert reviewed.ok, reviewed
+    before = _counts(engine)
+    preview = client.get(path, params=params).json()["data"]
+    applied = client.post(
+        path,
+        json={
+            **params,
+            "expected_fingerprint": fit["fingerprint"],
+            "actor": "operator",
+            "idempotency_key": "stale-after-draft",
+        },
+    )
+    assert applied.status_code == HTTPStatus.CONFLICT, applied.text
+    assert applied.json()["detail"]["errors"][0]["code"] == "SPRINT_CAPACITY_FIT_STALE"
+    assert preview["status"] == "unavailable"
+    assert _counts(engine) == before
+    assert set(_state(engine, project_id).values()) == {"selected"}
+    current = domain.position(project_id)
+    if decision:
+        assert (
+            planning_decision(current, "planning.sprint.plan").reason_code
+            == "SPRINT_PLAN_REVISION_REQUIRED"
+        )
+    else:
+        assert (
+            planning_decision(current, "planning.sprint.review").category
+            is NodeCategory.WAITING
+        )
+
+
 def test_capacity_preview_and_explicit_apply_share_api_and_cli_authority(
     engine: Engine,
     capacity_scope: tuple[int, tuple[int, ...]],
@@ -162,7 +358,9 @@ def test_capacity_preview_and_explicit_apply_share_api_and_cli_authority(
         )
         == 0
     )
-    assert json.loads(capsys.readouterr().out)["data"] == fit
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["data"] == fit
+    assert captured.err == ""
     assert _counts(engine) == original_counts
 
     fields = {
@@ -181,8 +379,9 @@ def test_capacity_preview_and_explicit_apply_share_api_and_cli_authority(
         external: "unselected",
     }
     events, receipts = _counts(engine)
-    assert events == original_counts[0] + 2
-    assert receipts == original_counts[1] + 3
+    # Each displayed Keep or Defer is one decision, plus the batch receipt.
+    assert events == original_counts[0] + 3
+    assert receipts == original_counts[1] + 4
     assert client.post(path, json=fields).json() == applied.json()
     assert (
         main(

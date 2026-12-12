@@ -9,7 +9,7 @@ import stat
 import sys
 from contextlib import contextmanager, suppress
 from threading import Event, Thread
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING
 
 from services.contracts.provider_retry import ProviderAuditError
 from utils.cli_output import emit
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from services.contracts.provider_activity import (
-        ProviderActivitySnapshot,
+        ProviderActivityReader,
         ProviderCallActivity,
     )
 
@@ -32,17 +32,6 @@ _PROGRESS_LINE: re.Pattern[str] = re.compile(
     r"(?: retry\. Eligible at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)?\.",
     re.ASCII,
 )
-
-
-@runtime_checkable
-class ProviderActivityReader(Protocol):
-    """Read committed display facts without running or renewing an attempt."""
-
-    def provider_activity(
-        self, *, project_id: int, idempotency_key: str
-    ) -> ProviderActivitySnapshot | None:
-        """Return a point-in-time snapshot for the action."""
-        ...
 
 
 @contextmanager

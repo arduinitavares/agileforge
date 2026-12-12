@@ -16,7 +16,7 @@ from typing import Literal, NoReturn, Protocol, cast
 from pydantic import TypeAdapter, ValidationError
 
 from cli.production_state import ProductionStateError
-from cli.provider_progress import ProviderActivityReader, watch_provider_progress
+from cli.provider_progress import watch_provider_progress
 from cli.repository_transfer import RepositoryTransferError
 from cli.workflow_commands import (
     workflow_next,
@@ -63,6 +63,7 @@ from services.application import (
     VisionRevisionRequest,
     production_application,
 )
+from services.contracts.provider_activity import ProviderActivityReader
 from services.contracts.story import is_story_sentinel_text
 from services.sprint_capacity_fit import SprintCapacityFitRequest
 from services.sprint_ownership import SprintOwnerEvidence, sprint_owner_projection

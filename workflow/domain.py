@@ -147,6 +147,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy.engine import Engine
 
+    from services.contracts.provider_activity import ProviderActivitySnapshot
     from services.repository_probe import TaskRepositoryProbe
     from services.task_repository_evidence import PreparedTaskRepositoryEvidence
     from workflow.clock import Clock
@@ -352,6 +353,17 @@ class WorkflowDomain:
         """Return an audit writer that owns each independently committed session."""
         return ProviderAttemptAuditRepository(self._engine)
 
+    def provider_activity(
+        self, *, project_id: int, idempotency_key: str
+    ) -> ProviderActivitySnapshot | None:
+        """Check activity in the same snapshot and graph used for send authority."""
+        return ProviderAttemptAuditRepository(self._engine).activity(
+            project_id=project_id,
+            idempotency_key=idempotency_key,
+            evaluated_at=self.evaluation_time(),
+            is_current=self._provider_attempt_current,
+        )
+
     def provider_attempt_lease_remaining_seconds(
         self, *, project_id: int, attempt_id: int, attempt_fingerprint: str
     ) -> float:
@@ -397,30 +409,40 @@ class WorkflowDomain:
         evaluated_at: datetime,
     ) -> bool:
         row = load_attempt(session, project_id=project_id, attempt_id=attempt_id)
-        snapshot = WorkflowFactRepository(session).load(project_id)
+        return (
+            row is not None
+            and row.attempt_fingerprint == attempt_fingerprint
+            and owner_guard_matches(session, row)
+            and self._provider_attempt_current(session, row, evaluated_at)
+        )
+
+    def _provider_attempt_current(
+        self, session: Session, row: WorkflowNodeAttempt, evaluated_at: datetime
+    ) -> bool:
+        """Check durable authority without granting a local right to send."""
+        attempt_id = row.workflow_node_attempt_id
+        if attempt_id is None:
+            return False
+        snapshot = WorkflowFactRepository(session).load(row.project_id)
         position = self._graph.evaluate(snapshot, evaluated_at)
         latest = max(
             (
                 attempt.attempt_id
                 for attempt in snapshot.node_attempts
-                if row is not None
-                and attempt.node_id == row.node_id
+                if attempt.node_id == row.node_id
                 and attempt.instance_key == row.instance_key
             ),
             default=None,
         )
         return (
-            row is not None
-            and row.attempt_fingerprint == attempt_fingerprint
-            and immutable_attempt_matches(row)
-            and owner_guard_matches(session, row)
+            immutable_attempt_matches(row)
             and row.graph_version == self._graph.graph_version
             and evaluated_at < effective_attempt_expiry(session, row)
             and row.business_fact_fingerprint == business_fact_fingerprint(snapshot)
             and self._attempt_input_matches(row)
-            and latest == row.workflow_node_attempt_id
+            and latest == attempt_id
             and load_attempt_outcome(
-                session, project_id=project_id, attempt_id=attempt_id
+                session, project_id=row.project_id, attempt_id=attempt_id
             )
             is None
             and any(
