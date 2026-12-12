@@ -4523,13 +4523,40 @@ def test_review_evidence_is_rendered_before_decision_controls() -> None:
     assert "visiblePlanningReview" not in source
 
 
-def test_dashboard_sends_machine_binding_outside_semantic_body() -> None:
+def test_dashboard_sends_machine_binding_outside_semantic_body(
+    dashboard_harness: DashboardHarness,
+) -> None:
     """Keep review guard values in headers instead of semantic JSON."""
-    source = _PROJECT_JS.read_text(encoding="utf-8")
+    instance = "backlog_item:PBI-000001"
+    fake = _delivery_ready_fake([_story_generation_action("backlog_item:PBI-000002")])
+    fake.planning_review_overrides["/story/reviews"] = {
+        "items": [_story_review(instance)]
+    }
+    context, page = _open_project_page(dashboard_harness, fake)
+    try:
+        page.locator(
+            '[data-planning-review="story"][data-review-decision="feedback"]'
+        ).click()
+        rationale = "Clarify the acceptance criteria."
+        page.locator("#human-action-rationale").fill(rationale)
+        request_id = str(uuid4())
+        page.evaluate("(id) => { crypto.randomUUID = () => id; }", request_id)
+        with page.expect_request("**/api/projects/1/story/decide") as pending:
+            page.locator("#human-action-submit").click()
 
-    assert "X-AgileForge-Expected-Decision" in source
-    assert "X-AgileForge-Expected-Instance" in source
-    assert "body: JSON.stringify(semanticMutationPayload(fields))" in source
+        request = pending.value
+        assert request.method == "POST"
+        headers = request.headers
+        assert headers["x-agileforge-expected-decision"] == f"decision-{instance}"
+        assert headers["x-agileforge-expected-instance"] == instance
+        assert request.post_data_json == {
+            "idempotency_key": f"dashboard-{request_id}",
+            "actor": "dashboard-ui",
+            "decision": "feedback",
+            "rationale": rationale,
+        }
+    finally:
+        context.close()
 
 
 def test_dashboard_live_surface_has_no_retired_stage_or_copy() -> None:

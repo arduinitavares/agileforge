@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
 _KEY = "owned-start"
 _CANARY = "private-canary-from-event"
-_AUTHORITY_STEP_SECONDS = 40
+_LEASE_RENEWAL_INTERVAL_SECONDS = 40
 _RETRY_DELAY_SECONDS = 4.0
 
 
@@ -333,7 +333,7 @@ def test_renewed_no_deadline_send_remains_active_then_expires(
     start = activity.start()
     activity.audit.append_started(start)
     for _ in range(3):
-        activity.clock.now_value += timedelta(seconds=_AUTHORITY_STEP_SECONDS)
+        activity.clock.now_value += timedelta(seconds=_LEASE_RENEWAL_INTERVAL_SECONDS)
         activity.domain.renew_provider_attempt(activity.guard)
     snapshot = activity.app.provider_activity(
         project_id=start.project_id, idempotency_key=_KEY
