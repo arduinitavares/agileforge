@@ -1,0 +1,108 @@
+name: AI review
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open PR number (same repository, drafts for preview only)
+        required: true
+        type: number
+      dry_run:
+        description: Preview scope only, without calling OpenAI or posting
+        type: boolean
+        default: true
+      mode:
+        description: Review, offer one-click edits, or diagnose failed CI
+        type: choice
+        options: [review, suggest, diagnose]
+        default: review
+      ci_run:
+        description: Failed CI run ID (required for diagnosis)
+        type: number
+        default: 0
+  pull_request_target:
+    branches: ['master']
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  eligibility:
+    # Check the actor independently of the repository Actions policy.
+    if: >-
+      github.repository_id == '1078701638' &&
+      github.repository_owner_id == '22860948' &&
+      github.actor_id == '22860948' &&
+      github.triggering_actor == github.actor &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.event_name == 'workflow_dispatch' &&
+        (inputs.dry_run ||
+         (inputs.mode == 'diagnose' && vars.AI_DIAGNOSIS_ENABLED == 'true') ||
+         (inputs.mode != 'diagnose' && vars.AI_REVIEW_ENABLED == 'true'))) ||
+       (github.event_name == 'pull_request_target' &&
+        vars.AI_REVIEW_ENABLED == 'true' &&
+        github.event.pull_request.user.id == 22860948 &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.base.ref == github.event.repository.default_branch &&
+        !github.event.pull_request.draft) ||
+       (github.event_name == 'workflow_run' &&
+        vars.AI_DIAGNOSIS_ENABLED == 'true' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+        github.event.workflow_run.conclusion == 'failure' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.pull_requests[0].number != null))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      number: ${{ steps.verify.outputs.number }}
+    steps:
+      # Only read metadata. Never execute PR code or download logs or artifacts.
+      - id: verify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr_number || github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+          PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          DIAGNOSE: ${{ github.event_name == 'workflow_run' || inputs.mode == 'diagnose' }}
+          CI_RUN: ${{ inputs.ci_run || github.event.workflow_run.id }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          if [[ "$DIAGNOSE" == true ]]; then
+            [[ "$CI_RUN" =~ ^[1-9][0-9]*$ ]]
+            HEAD_SHA=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" |
+              jq -r 'select(.event == "pull_request" and .path == ".github/workflows/ci.yml"
+                and .conclusion == "failure" and .head_repository.full_name == env.GITHUB_REPOSITORY
+                and .actor.id == 22860948 and (.run_attempt == 1 or .triggering_actor.id == 22860948)
+                and any(.pull_requests[]; .number == (env.PR | tonumber))) | .head_sha')
+            [[ -n "$HEAD_SHA" ]] || exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -r 'select(.state == "open" and .base.ref == "master"
+              and .head.repo.full_name == env.GITHUB_REPOSITORY
+              and (env.HEAD_SHA == "" or .head.sha == env.HEAD_SHA)
+              and (env.PREVIEW == "true" or (.draft == false and .user.id == 22860948)))
+              | "number=\(.number)"' >> "$GITHUB_OUTPUT"
+
+  advisory:
+    needs: eligibility
+    if: needs.eligibility.outputs.number != ''
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    uses: arduinitavares/ai-workflows/.github/workflows/pr-review.yml@257d5a2b781f072e6610cc2c0793c4bd3622d6ea
+    with:
+      pr_number: ${{ fromJSON(format('{0}', inputs.pr_number || github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || 0)) }}
+      mode: ${{ inputs.mode || (github.event_name == 'workflow_run' && 'diagnose' || 'review') }}
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      ci_run: ${{ fromJSON(format('{0}', inputs.ci_run || github.event.workflow_run.id || 0)) }}
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

@@ -89,7 +89,12 @@ def test_workflow_triggers_default_branch_and_manual_runs(
     """Run for pull requests, default-branch pushes, and manual dispatches."""
     triggers = _mapping(workflow["on"])
 
-    assert "pull_request" in triggers
+    assert set(_sequence(_mapping(triggers["pull_request"])["types"])) == {
+        "opened",
+        "synchronize",
+        "reopened",
+        "ready_for_review",
+    }
     assert "workflow_dispatch" in triggers
     assert _mapping(triggers["push"])["branches"] == ["master"]
 
@@ -111,7 +116,7 @@ def test_workflow_has_read_only_permissions_and_cancellation(
 def test_workflow_has_required_runtimes(workflow: dict[str, object]) -> None:
     """Pin every Python CI job to the canonical repository runtime."""
     expected = {
-        "python-313": ("ubuntu-latest", CANONICAL_PYTHON),
+        "python-313": ("ubuntu-24.04", CANONICAL_PYTHON),
         "linux-container": ("ubuntu-latest", CANONICAL_PYTHON),
         "linux-arm64-production": ("ubuntu-24.04-arm", CANONICAL_PYTHON),
     }
@@ -270,6 +275,8 @@ def test_actions_and_uv_are_exactly_pinned(workflow: dict[str, object]) -> None:
             assert separator == "@"
             assert FULL_SHA.fullmatch(revision), uses
             observed_actions.setdefault(action, set()).add(revision)
+            if action == "actions/checkout":
+                assert _mapping(step["with"])["persist-credentials"] is False
             if action == "astral-sh/setup-uv":
                 assert _mapping(step["with"])["version"] == CI_UV_VERSION
 
@@ -313,6 +320,7 @@ def test_jobs_invoke_locked_repository_surfaces(workflow: dict[str, object]) -> 
         "tests/test_vision_interview_ui.mjs",
         "tests/test_product_goal_interview_ui.mjs",
         "tests/test_project_lifecycle_summary.mjs",
+        "tests/test_issue_triage.mjs",
     }
     assert required_suites <= set(frontend_tests[2:])
 
@@ -424,7 +432,7 @@ def test_linux_full_gate_has_room_for_the_canonical_validation_budget(
     """Reserve the proven full-gate budget without changing its command."""
     job = _job(workflow, "python-313")
 
-    assert job["runs-on"] == "ubuntu-latest"
+    assert job["runs-on"] == "ubuntu-24.04"
     assert job["timeout-minutes"] == LINUX_FULL_GATE_TIMEOUT_MINUTES
 
 
