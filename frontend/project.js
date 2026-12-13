@@ -107,6 +107,20 @@ const DELIVERY_ACTION_CONFIG = {
     },
 };
 
+const PROVIDER_ACTION_ENDPOINTS = new Set([
+    'vision/bootstrap',
+    'vision/respond',
+    'goals/respond',
+    'specifications/structure',
+    'backlog/generate',
+    'backlog/correct',
+    'roadmap/generate',
+    'story/generate',
+    'story/correct',
+    'sprint/generate',
+]);
+const PROVIDER_ACTIVITY_INTERVAL_MS = 1000;
+
 const LIFECYCLE_CARD_STATES = {
     active: {
         status: 'Active',
@@ -155,6 +169,7 @@ let activeSprintMutation = null;
 let activeSprintRetryMutation = null;
 let activeSprintRetryPreview = null;
 let activeCockpitAction = null;
+let activeProviderActivity = null;
 let activeDeliveryUnreconciled = false;
 let sprintStartRetry = null;
 let backlogFeedbackFocusIntent = false;
@@ -1933,9 +1948,149 @@ function syncSprintCapacityButton(form) {
     const input = form?.querySelector?.('[name="max_story_points"]');
     const submit = form?.querySelector?.('button[type="submit"]');
     if (!input || !submit || form.dataset.submitting === 'true') return false;
-    const valid = sprintCapacityPoints(input.value) !== null;
+    const valid = form.dataset.applyingCapacityFit !== 'true'
+        && sprintCapacityPoints(input.value) !== null;
     submit.disabled = !valid;
     return valid;
+}
+
+const sprintCapacityFitReads = new WeakMap();
+
+function sprintCapacityFitMarkup(preview) {
+    if (preview?.status === 'unavailable') {
+        return `<p>${escapeWorkflowText(preview.message || 'Capacity fit is unavailable.')}</p>`;
+    }
+    const totals = `<p>${escapeWorkflowText(preview.selected_story_points)} points selected / ${escapeWorkflowText(preview.max_story_points)} maximum</p>`;
+    if (preview.status === 'within_capacity') return totals;
+    if (preview.status === 'empty') return `${totals}<p>No dependency-safe selection fits this capacity.</p>`;
+    if (preview.status !== 'fit' || !isSha256Fingerprint(preview.fingerprint)
+        || !Array.isArray(preview.recommended) || !preview.recommended.length
+        || !Array.isArray(preview.deferred) || !preview.deferred.length) {
+        return '<p>Capacity fit is unavailable. Refresh and try again.</p>';
+    }
+    const storyList = (label, stories) => `
+        <p class="font-semibold">${label}</p>
+        <ul class="list-disc pl-5">${stories.map((story) => `
+            <li>${escapeWorkflowText(story.backlog_item_id)} / ${escapeWorkflowText(story.story_item_id)}
+                · ${escapeWorkflowText(story.title)} (${escapeWorkflowText(story.story_points)} pts)</li>
+        `).join('')}</ul>`;
+    return `${totals}
+        <p class="font-semibold text-slate-900">Recommended fit · ${escapeWorkflowText(preview.recommended_story_points)} of ${escapeWorkflowText(preview.max_story_points)} points</p>
+        ${storyList('Keep selected', preview.recommended)}
+        ${storyList('Defer', preview.deferred)}
+        <div class="flex flex-wrap gap-2">
+            <button type="button" data-apply-sprint-capacity-fit class="${BUTTON_SECONDARY}">Apply capacity fit</button>
+            <button type="button" data-dismiss-sprint-capacity-fit class="${BUTTON_SECONDARY}">Dismiss</button>
+        </div>`;
+}
+
+async function refreshSprintCapacityFit(form) {
+    const panel = form?.querySelector?.('[data-sprint-capacity-recommendation]');
+    if (!panel || form.dataset.applyingCapacityFit === 'true') return;
+    const input = form.querySelector('[name="max_story_points"]');
+    const capacity = sprintCapacityPoints(input?.value);
+    sprintCapacityFitReads.get(form)?.controller.abort();
+    sprintCapacityFitReads.delete(form);
+    panel.hidden = capacity === null;
+    if (capacity === null) {
+        panel.textContent = '';
+        return;
+    }
+
+    const projectId = selectedProjectId;
+    const controller = new AbortController();
+    const read = { controller, preview: null };
+    sprintCapacityFitReads.set(form, read);
+    panel.textContent = 'Checking the selected Stories…';
+    const isCurrent = () => form.isConnected && projectId === selectedProjectId
+        && sprintCapacityFitReads.get(form) === read;
+    try {
+        const response = await requestJson(`/api/projects/${projectId}/sprint/capacity-fit?max_story_points=${capacity}`, {
+            cache: 'no-store',
+            signal: controller.signal,
+        });
+        if (!isCurrent()) return;
+        const preview = response?.data;
+        if (preview?.project_id !== projectId || preview?.max_story_points !== capacity) {
+            throw new Error('The capacity fit did not match the current request.');
+        }
+        panel.innerHTML = sprintCapacityFitMarkup(preview);
+        read.preview = preview;
+    } catch (error) {
+        if (isCurrent()) panel.textContent = error.message;
+    }
+}
+
+function dismissSprintCapacityFit(form) {
+    sprintCapacityFitReads.delete(form);
+    const panel = form.querySelector('[data-sprint-capacity-recommendation]');
+    panel.innerHTML = `<button type="button" data-refresh-sprint-capacity-fit class="${BUTTON_SECONDARY}">Review capacity fit</button>`;
+    panel.querySelector('button')?.focus();
+}
+
+function setSprintCapacityFitNotice(message) {
+    const notice = document.getElementById('sprint-capacity-fit-notice');
+    if (!notice) return;
+    notice.textContent = message;
+    notice.hidden = !message;
+}
+
+async function applySprintCapacityFit(form) {
+    if (activeCockpitAction || activeDeliveryUnreconciled || form.dataset.applyingCapacityFit === 'true') return;
+    const preview = sprintCapacityFitReads.get(form)?.preview;
+    const input = form.querySelector('[name="max_story_points"]');
+    const panel = form.querySelector('[data-sprint-capacity-recommendation]');
+    const projectId = selectedProjectId;
+    if (preview?.status !== 'fit' || preview.project_id !== projectId
+        || preview.max_story_points !== sprintCapacityPoints(input?.value)
+        || !isSha256Fingerprint(preview.fingerprint)) return;
+
+    const payload = semanticMutationPayload({
+        max_story_points: preview.max_story_points,
+        expected_fingerprint: preview.fingerprint,
+    });
+    const token = payload.idempotency_key;
+    const apply = () => requestJson(`/api/projects/${projectId}/sprint/capacity-fit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    sprintCapacityFitReads.delete(form);
+    form.dataset.applyingCapacityFit = 'true';
+    input.disabled = true;
+    syncSprintCapacityButton(form);
+    panel.textContent = 'Applying the capacity fit…';
+    setProjectError('');
+    setSprintCapacityFitNotice('');
+    setCockpitActionBusy(true, 'sprint_capacity_fit', { token, busyLabel: 'Applying capacity fit…' });
+    try {
+        let result;
+        try {
+            result = await apply();
+        } catch (error) {
+            if (error.status) throw error;
+            result = await apply();
+        }
+        if (result?.data?.fingerprint !== preview.fingerprint) {
+            throw new Error('The server did not confirm the applied capacity fit.');
+        }
+        setSprintCapacityFitNotice(`Capacity fit applied. ${preview.recommended_story_points} of ${preview.max_story_points} points selected. Confirm dependencies for the updated scope before generating a Sprint plan.`);
+        const loadSequence = dashboardLoadSequence + 1;
+        if (await loadDashboard() !== true && !isDashboardReconciled(loadSequence)) {
+            throw new Error('The fit was applied. Refresh to load the updated selection.');
+        }
+    } catch (error) {
+        if (!error.status || error.status >= 500) {
+            activeDeliveryUnreconciled = true;
+            setProjectError('Refresh the project to confirm the current selection.');
+        }
+        panel.textContent = error.message;
+    } finally {
+        delete form.dataset.applyingCapacityFit;
+        input.disabled = activeDeliveryUnreconciled;
+        syncSprintCapacityButton(form);
+        setCockpitActionBusy(false, 'sprint_capacity_fit', { token });
+    }
 }
 
 const SPRINT_OWNER_CASEFOLD_EXPANSIONS = new Map([
@@ -2850,65 +3005,6 @@ function deliveryGenerationActionMarkup(action, position = {}, reviews = {}, ind
             ? `<p class="mt-1 text-xs leading-5 text-slate-500">Recommendation from completed Sprint metrics: ${escapeWorkflowText(capacity.rationale)}</p>`
             : `<p class="mt-1 text-xs leading-5 text-slate-500">${escapeWorkflowText(capacity.rationale)}</p>`;
 
-        const candidateItems = Array.isArray(context?.sprintCandidates?.items)
-            ? context.sprintCandidates.items
-            : (Array.isArray(lifecycleState?.sprintCandidates?.items) ? lifecycleState.sprintCandidates.items : []);
-        const totalCandidatePoints = candidateItems.reduce((acc, c) => acc + (Number(c?.story_points) || 0), 0);
-        const maxPointsVal = Number(capacity.points) || null;
-        const overCapacity = maxPointsVal !== null && totalCandidatePoints > maxPointsVal;
-        const pointsDelta = maxPointsVal !== null ? totalCandidatePoints - maxPointsVal : 0;
-
-        let capacityMeterMarkup = '';
-        if (candidateItems.length > 0) {
-            const meterPct = maxPointsVal ? Math.min(100, Math.round((totalCandidatePoints / maxPointsVal) * 100)) : 100;
-            const meterColor = overCapacity ? 'bg-amber-500' : 'bg-blue-600';
-            const statusBadge = overCapacity
-                ? `<span class="rounded bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-800">Over capacity (+${pointsDelta} pts)</span>`
-                : `<span class="rounded bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-800">Within capacity</span>`;
-
-            let fitRecommendation = '';
-            if (overCapacity && maxPointsVal > 0) {
-                const sorted = [...candidateItems].sort((a, b) => (Number(a.rank) || 0) - (Number(b.rank) || 0));
-                let runningSum = 0;
-                const recommendedSubset = [];
-                for (const item of sorted) {
-                    const pts = Number(item.story_points) || 0;
-                    if (runningSum + pts <= maxPointsVal) {
-                        recommendedSubset.push(item);
-                        runningSum += pts;
-                    }
-                }
-                if (recommendedSubset.length > 0) {
-                    const subsetIds = recommendedSubset.map((s) => escapeWorkflowText(s.source_story_item_id || (`Story #${s.story_id}`))).join(', ');
-                    fitRecommendation = `
-                        <div class="mt-2.5 rounded-md border border-amber-300 bg-amber-50/90 p-3 text-xs text-amber-900 space-y-1.5" data-sprint-capacity-recommendation="true">
-                            <div class="flex items-center gap-1.5 font-bold text-amber-950">
-                                <span class="material-symbols-outlined text-[16px] text-amber-700" aria-hidden="true">lightbulb</span>
-                                <span>Automated Scope Fit Recommendation (${runningSum} of ${maxPointsVal} pts)</span>
-                            </div>
-                            <p class="leading-relaxed">Your selected candidate scope (${totalCandidatePoints} pts) exceeds your target capacity by ${pointsDelta} pts. We recommend selecting <strong>${subsetIds}</strong> (${runningSum} pts total) to fit safely within capacity.</p>
-                        </div>
-                    `;
-                }
-            }
-
-            capacityMeterMarkup = `
-                <div class="mt-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
-                    <div class="flex items-center justify-between text-xs">
-                        <span class="font-semibold text-slate-700">Sprint Capacity Fit:</span>
-                        <div class="flex items-center gap-2">
-                            <span class="font-mono font-semibold text-slate-900">${totalCandidatePoints} pts selected / ${maxPointsVal ?? '?'} max</span>
-                            ${statusBadge}
-                        </div>
-                    </div>
-                    <div class="h-2 w-full overflow-hidden rounded-full bg-slate-200">
-                        <div class="h-full rounded-full ${meterColor} transition-all duration-300" style="width: ${meterPct}%"></div>
-                    </div>
-                    ${fitRecommendation}
-                </div>
-            `;
-        }
-
         return `<form data-delivery-generation-action="${escapeWorkflowText(action.request_kind)}"
             data-delivery-generation-form="${escapeWorkflowText(action.request_kind)}" ${bindingAttributes}
             class="space-y-4 rounded-lg border border-slate-200 p-4">
@@ -2924,7 +3020,8 @@ function deliveryGenerationActionMarkup(action, position = {}, reviews = {}, ind
                 <input id="delivery-max-story-points-${index}" name="max_story_points" type="number" min="1" step="1" inputmode="numeric" required${recommendedValue}
                     class="mt-1.5 w-full rounded-lg border-slate-300 text-sm focus:border-accent focus:ring-accent" />
                 ${capacityGuidance}
-                ${capacityMeterMarkup}
+                <div data-sprint-capacity-recommendation aria-live="polite" hidden
+                    class="mt-3 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700"></div>
             </div>
             <button type="submit"${disabledAttr} class="${BUTTON_PRIMARY}">
                 <span class="material-symbols-outlined" aria-hidden="true">${details.icon}</span>
@@ -3961,6 +4058,20 @@ function workspaceTriageMarkup(sprintState, history, actions) {
     return `<section class="rounded-lg border border-slate-200 bg-white p-4" data-workspace-triage="true"><p class="text-xs font-semibold uppercase tracking-wide text-slate-500">Learn and triage</p><p class="mt-1 text-sm text-slate-700">${attempt ? `Attempt ${escapeWorkflowText(attempt.ordinal)} · ${escapeWorkflowText(attempt.status)}` : 'Retained execution attempt is unavailable for the selected scope.'}</p>${triage ? `<div class="mt-3 text-sm text-slate-700">${triage.length ? triage.map((entry) => `<div class="mt-2 rounded border border-slate-200 bg-slate-50 p-2">${humanValueMarkup(entry)}</div>`).join('') : 'No retained triage entries.'}</div>` : '<p class="mt-3 text-sm text-slate-600">Triage evidence unavailable.</p>'}${workspaceScopedActionMarkup(triageAction, 'Record Sprint triage')}</section>`;
 }
 
+function storyDeliveryLockMarkup(position) {
+    const decisions = Array.isArray(position?.decisions) ? position.decisions : [];
+    const blocked = decisions.filter((decision) => (
+        decision.node_id === 'planning.story.generate'
+        && decision.category === 'blocked'
+        && decision.reason_code === 'STORY_REPLACEMENT_DELIVERED'
+    ));
+    const message = blocked[0]?.blockers?.find((blocker) => blocker.code === blocked[0].reason_code)?.message;
+    const items = blocked.map((decision) => decision.instance_key?.replace(/^backlog_item:/, '')).filter(Boolean);
+    return message && items.length
+        ? `<p class="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700"><strong>${escapeWorkflowText(items.join(', '))}</strong> ${escapeWorkflowText(message)}</p>`
+        : '';
+}
+
 function deliveryPanelMarkup(position, reviews = {}, actions = [], context = {}) {
     const storyItems = Array.isArray(reviews.stories?.items) ? reviews.stories.items : [];
     const backlogState = { position, planningReviews: reviews, actions };
@@ -4013,6 +4124,7 @@ function deliveryPanelMarkup(position, reviews = {}, actions = [], context = {})
     );
 
     const readinessSection = storyReadinessMarkup(stories, context);
+    const storyDeliveryLockSection = storyDeliveryLockMarkup(position);
     const dependencySection = storyDependencyReviewMarkup(dependencyAction, stories, dependencies);
     const candidateSection = sprintCandidatePoolMarkup(candidates);
     const sprintSection = sprintStatusMarkup(
@@ -4051,7 +4163,7 @@ function deliveryPanelMarkup(position, reviews = {}, actions = [], context = {})
     const stageSections = {
         5: [backlogCard, ...actionFor('record_backlog_draft')],
         6: [acceptedRoadmapCard, roadmapCard, ...actionFor('record_roadmap_draft')],
-        7: [...storyReviewCards, readinessSection, dependencySection, candidateSection, ...actionFor('record_story_draft')],
+        7: [...storyReviewCards, readinessSection, storyDeliveryLockSection, dependencySection, candidateSection, ...actionFor('record_story_draft')],
         8: [sprintPlanRetirementMarkup(position, actions), sprintPlanCard, candidateSection, workspaceSprintSection, sprintBoardNavigation, ...actionFor('record_sprint_plan')],
         9: [taskBoard, workspaceSprintContextMarkup(context?.sprintStatus)],
         10: [workspaceCloseStoriesMarkup(context?.sprintStatus, actions)],
@@ -4066,6 +4178,7 @@ function deliveryPanelMarkup(position, reviews = {}, actions = [], context = {})
             sprintSection,
             `<div class="grid gap-4">${[acceptedRoadmapCard, ...allReviewCards].filter(Boolean).join('')}</div>`,
             readinessSection,
+            storyDeliveryLockSection,
             dependencySection,
             candidateSection,
             actionMarkup.length ? actionMarkup.join('') : '',
@@ -5393,6 +5506,9 @@ function renderDashboard() {
     renderMasterStageNav();
     updateStageView();
     restoreWorkspaceRenderState();
+    const sprintForm = document.querySelector('[data-delivery-generation-form="record_sprint_plan"]');
+    syncSprintCapacityButton(sprintForm);
+    refreshSprintCapacityFit(sprintForm);
     workspaceRenderScope = workspaceRenderKey();
     workspaceRenderedRepositoryPath = lifecycleState.repository?.repository?.worktree_path ?? null;
     reapplySpecificationSourceRecoveryFeedback();
@@ -5736,6 +5852,80 @@ async function loadDashboard() {
     }
 }
 
+function providerActivityText(snapshot, projectId) {
+    if (snapshot?.project_id !== projectId || !Array.isArray(snapshot.calls)) {
+        return 'Provider activity is temporarily unavailable.';
+    }
+    const active = snapshot.calls.flatMap((call) => {
+        const ordinal = call?.try_ordinal;
+        const maximum = call?.max_attempts;
+        if (!Number.isInteger(ordinal) || !Number.isInteger(maximum)
+            || ordinal < 1 || ordinal > maximum || maximum > 10) return [];
+        const attempt = `Attempt ${ordinal} of ${maximum} · `;
+        if (call.state === 'sending') return [attempt + 'Waiting for provider.'];
+        if (call.state !== 'retry_scheduled' || typeof call.next_eligible_retry_at !== 'string') {
+            return [];
+        }
+        const eligible = new Date(call.next_eligible_retry_at);
+        if (Number.isNaN(eligible.getTime())) return [];
+        return [attempt + `Waiting for provider retry. Eligible at ${eligible.toLocaleTimeString()}.`];
+    });
+    if (active.length) return active.join('\n');
+    return snapshot.calls.some((call) => call?.state !== 'terminal')
+        ? 'Provider activity is unavailable.' : '';
+}
+
+function setProviderActivityStatus(message) {
+    const panel = document.getElementById('provider-activity-status');
+    if (!panel) return;
+    if (panel.textContent !== message) panel.textContent = message;
+    panel.hidden = !message;
+}
+
+function stopProviderActivity(activity = activeProviderActivity) {
+    if (activity === null || activeProviderActivity !== activity) return;
+    activeProviderActivity = null;
+    window.clearTimeout(activity.timer);
+    activity.controller.abort();
+    setProviderActivityStatus('');
+}
+
+function startProviderActivity(projectId, idempotencyKey) {
+    if (!document.getElementById('provider-activity-status')) return null;
+    stopProviderActivity();
+    const activity = { controller: new AbortController(), timer: null };
+    activeProviderActivity = activity;
+    const stillCurrent = () => activeProviderActivity === activity && projectId === selectedProjectId;
+    const poll = async () => {
+        if (!stillCurrent()) {
+            stopProviderActivity(activity);
+            return;
+        }
+        try {
+            const response = await requestJson(`/api/projects/${projectId}/provider-activity`, {
+                cache: 'no-store',
+                headers: { 'X-AgileForge-Activity-Key': idempotencyKey },
+                signal: activity.controller.signal,
+            });
+            if (!stillCurrent()) return;
+            if (response.data?.project_id === projectId && response.data.settled === true) {
+                stopProviderActivity(activity);
+                return;
+            }
+            setProviderActivityStatus(providerActivityText(response.data, projectId));
+        } catch (_error) {
+            if (stillCurrent()) setProviderActivityStatus('Provider activity is temporarily unavailable.');
+        } finally {
+            if (stillCurrent()) activity.timer = window.setTimeout(poll, PROVIDER_ACTIVITY_INTERVAL_MS);
+            else stopProviderActivity(activity);
+        }
+    };
+    activity.timer = window.setTimeout(poll, PROVIDER_ACTIVITY_INTERVAL_MS);
+    return activity;
+}
+
+window.addEventListener('pagehide', () => stopProviderActivity());
+
 async function postAction(action, fields = {}, options = {}) {
     if (!action) throw new Error('This action is not available in the current lifecycle state.');
     const headers = { 'Content-Type': 'application/json' };
@@ -5751,11 +5941,19 @@ async function postAction(action, fields = {}, options = {}) {
     if (options.expectedSource) {
         headers['X-AgileForge-Expected-Source'] = options.expectedSource;
     }
-    return requestJson(`/api/projects/${selectedProjectId}/${action.endpoint}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(semanticMutationPayload(fields)),
-    });
+    const projectId = selectedProjectId;
+    const payload = semanticMutationPayload(fields);
+    const activity = PROVIDER_ACTION_ENDPOINTS.has(action.endpoint)
+        ? startProviderActivity(projectId, payload.idempotency_key) : null;
+    try {
+        return await requestJson(`/api/projects/${projectId}/${action.endpoint}`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+        });
+    } finally {
+        stopProviderActivity(activity);
+    }
 }
 
 function setDialogError(message) {
@@ -7848,7 +8046,10 @@ function installInteractions() {
 
     document.addEventListener('input', (event) => {
         const form = event.target?.closest?.('[data-delivery-generation-form="record_sprint_plan"]');
-        if (form) syncSprintCapacityButton(form);
+        if (form && event.target.name === 'max_story_points') {
+            syncSprintCapacityButton(form);
+            refreshSprintCapacityFit(form);
+        }
     });
 
     document.addEventListener('click', async (event) => {
@@ -7873,6 +8074,21 @@ function installInteractions() {
         }
         const button = event.target.closest('button');
         if (!button) return;
+        const fitForm = button.closest('[data-delivery-generation-form="record_sprint_plan"]');
+        if (fitForm) {
+            if (button.hasAttribute('data-apply-sprint-capacity-fit')) {
+                await applySprintCapacityFit(fitForm);
+                return;
+            }
+            if (button.hasAttribute('data-dismiss-sprint-capacity-fit')) {
+                dismissSprintCapacityFit(fitForm);
+                return;
+            }
+            if (button.hasAttribute('data-refresh-sprint-capacity-fit')) {
+                refreshSprintCapacityFit(fitForm);
+                return;
+            }
+        }
         if (button.dataset.reviewScope) {
             if (activeCockpitAction || activeDeliveryUnreconciled) return;
             const copy = reviewDialogCopy(button.dataset.reviewScope, button.dataset.reviewDecision);

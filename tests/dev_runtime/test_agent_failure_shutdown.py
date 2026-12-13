@@ -189,6 +189,13 @@ def launcher_checkout(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "tests/issue_201_launcher_model.py",
     )
     _git(checkout, "commit", "-m", "test: install issue 201 provider-free leaf")
+    # Compile dependencies once during setup so the first timed launch doesn't
+    # spend part of its exit budget compiling them for both cases.
+    _run(
+        ("uv", "sync", "--locked", "--compile-bytecode", "--directory", str(checkout)),
+        cwd=checkout,
+        env=_sanitized_launcher_environment(),
+    )
     return checkout
 
 

@@ -15,6 +15,7 @@ from services.planning_lineage import (
 from services.story_rank import story_rank_is_valid
 from workflow.contracts import (
     GRAPH_VERSION,
+    STORY_REPLACEMENT_DELIVERED,
     Blocker,
     FactReference,
     InputField,
@@ -40,6 +41,7 @@ from workflow.planning_integrity import (
     active_dependency_review_edges,
     current_dependency_closure,
     current_task_content_fingerprint,
+    delivered_story_units,
     dependency_edges_have_cycle,
     dependency_review_fingerprint,
     historical_dependency_edges,
@@ -516,7 +518,20 @@ def _current_backlog_items(
     )
 
 
-def _story_generate_rule(
+def _story_delivery_lock_evaluation(
+    artifact: PlanningArtifactFact, *, instance_key: str
+) -> RuleEvaluation:
+    lock = STORY_REPLACEMENT_DELIVERED
+    return RuleEvaluation(
+        RuleCategory.BLOCKED,
+        lock.code.value,
+        instance_key=instance_key,
+        blockers=(Blocker(code=lock.code.value, message=lock.message),),
+        fact_references=(_artifact_reference(artifact),),
+    )
+
+
+def _story_generate_rule(  # noqa: C901
     snapshot: WorkflowFactSnapshot,
     _evaluated_at: datetime,
 ) -> tuple[RuleEvaluation, ...]:
@@ -532,6 +547,7 @@ def _story_generate_rule(
     backlog_items = _current_backlog_items(snapshot)
     if not backlog_items:
         return (RuleEvaluation(RuleCategory.INVALID, "BACKLOG_ITEMS_MISSING"),)
+    delivered_units = delivered_story_units(snapshot)
     evaluations: list[RuleEvaluation] = []
     for backlog_item in backlog_items:
         backlog_item_id = backlog_item.backlog_item_id
@@ -557,7 +573,11 @@ def _story_generate_rule(
             continue
         latest = state.latest
         if latest is not None:
-            if not _artifact_matches_lineage(latest, lineage, roadmap=roadmap):
+            if (backlog_item.backlog_artifact_id, backlog_item_id) in delivered_units:
+                evaluations.append(
+                    _story_delivery_lock_evaluation(latest, instance_key=instance_key)
+                )
+            elif not _artifact_matches_lineage(latest, lineage, roadmap=roadmap):
                 replacement_successor = _roadmap_replacement_story_successor(
                     latest,
                     lineage,
@@ -625,6 +645,10 @@ def _story_review_rule(
 ) -> tuple[RuleEvaluation, ...]:
     roadmap, roadmap_conflict = _accepted_current_roadmap(snapshot)
     lineage = _accepted_backlog(snapshot)
+    delivered_units = delivered_story_units(snapshot)
+    current_item_ids = {
+        item.backlog_item_id for item in _current_backlog_items(snapshot)
+    }
     evaluations: list[RuleEvaluation] = []
     backlog_item_ids = sorted(
         {
@@ -634,6 +658,7 @@ def _story_review_rule(
         }
     )
     for backlog_item_id in backlog_item_ids:
+        instance_key = f"backlog_item:{backlog_item_id}"
         state = _artifact_state(snapshot, "story", backlog_item_id=backlog_item_id)
         latest = state.latest
         if state.conflict or roadmap_conflict or lineage.conflict:
@@ -641,43 +666,34 @@ def _story_review_rule(
                 RuleEvaluation(
                     RuleCategory.INVALID,
                     "WORKFLOW_FACT_CONFLICT",
-                    instance_key=f"backlog_item:{backlog_item_id}",
+                    instance_key=instance_key,
                 )
             )
-        elif (
-            latest is not None
-            and latest.status == "pending_review"
-            and (
-                roadmap is None
-                or not _artifact_matches_lineage(latest, lineage, roadmap=roadmap)
-                or backlog_item_id
-                not in {
-                    item.backlog_item_id for item in _current_backlog_items(snapshot)
-                }
-            )
+            continue
+        if latest is None or latest.status != "pending_review":
+            continue
+        if (
+            roadmap is None
+            or not _artifact_matches_lineage(latest, lineage, roadmap=roadmap)
+            or backlog_item_id not in current_item_ids
         ):
             evaluations.append(
                 RuleEvaluation(
                     RuleCategory.INVALID,
                     "STORY_REVIEW_SOURCE_STALE",
-                    instance_key=f"backlog_item:{backlog_item_id}",
+                    instance_key=instance_key,
                 )
             )
-        elif latest is not None and latest.status == "pending_review":
-            if roadmap is None:
-                evaluations.append(
-                    RuleEvaluation(
-                        RuleCategory.INVALID,
-                        "STORY_REVIEW_SOURCE_STALE",
-                        instance_key=f"backlog_item:{backlog_item_id}",
-                    )
-                )
-                continue
+        elif (latest.backlog_artifact_id, backlog_item_id) in delivered_units:
+            evaluations.append(
+                _story_delivery_lock_evaluation(latest, instance_key=instance_key)
+            )
+        else:
             evaluations.append(
                 RuleEvaluation(
                     RuleCategory.WAITING,
                     "STORY_REVIEW_REQUIRED",
-                    instance_key=f"backlog_item:{backlog_item_id}",
+                    instance_key=instance_key,
                     fact_references=(
                         *_lineage_references(lineage),
                         _artifact_reference(roadmap),
@@ -1168,9 +1184,10 @@ def _project_dependency_problem(
     return None
 
 
-def _sprint_join(  # noqa: PLR0911
+def sprint_planning_candidates(  # noqa: PLR0911
     snapshot: WorkflowFactSnapshot,
 ) -> tuple[StoryFact, ...] | RuleEvaluation:
+    """Resolve the reviewed and complete candidate scope for Sprint planning."""
     project_problem = _project_dependency_problem(snapshot)
     if project_problem is not None:
         return project_problem
@@ -1317,6 +1334,15 @@ def _sprint_plan_cycle_head(
     return state.latest
 
 
+def sprint_capacity_fit_locked(snapshot: WorkflowFactSnapshot) -> bool:
+    """Protect the exact scope of a current draft, including pending revisions."""
+    if dependency_review_lifecycle_locked(snapshot):
+        return True
+    state = _artifact_state(snapshot, "sprint_plan")
+    head = _sprint_plan_cycle_head(snapshot, state)
+    return state.conflict or (head is not None and head.status != "accepted")
+
+
 def _existing_sprint_plan_evaluation(
     snapshot: WorkflowFactSnapshot,
     latest: PlanningArtifactFact,
@@ -1410,7 +1436,7 @@ def _sprint_plan_rule(
         == "SPRINT_PLAN_STALE"
     ):
         return (RuleEvaluation(RuleCategory.INVALID, "SPRINT_PLAN_STALE"),)
-    joined = _sprint_join(snapshot)
+    joined = sprint_planning_candidates(snapshot)
     if isinstance(joined, RuleEvaluation):
         return (joined,)
     if cycle_head is not None:
@@ -1434,7 +1460,7 @@ def _sprint_review_rule(
     cycle_head = _sprint_plan_cycle_head(snapshot, state)
     if cycle_head is None or cycle_head.status != "pending_review":
         return (RuleEvaluation(RuleCategory.SATISFIED, "SPRINT_REVIEW_NOT_PENDING"),)
-    joined = _sprint_join(snapshot)
+    joined = sprint_planning_candidates(snapshot)
     if isinstance(joined, RuleEvaluation):
         if joined.reason_code == "STORY_DEPENDENCY_CYCLE":
             return (joined,)
@@ -1613,7 +1639,7 @@ def _sprint_start_rule(  # noqa: PLR0911
         == "SPRINT_PLAN_STALE"
     ):
         return (RuleEvaluation(RuleCategory.INVALID, "SPRINT_PLAN_STALE"),)
-    joined = _sprint_join(snapshot)
+    joined = sprint_planning_candidates(snapshot)
     if isinstance(joined, RuleEvaluation):
         return (joined,)
     return _sprint_start_evaluation(snapshot, plan, joined)
@@ -1928,5 +1954,7 @@ __all__ = [
     "planning_graph",
     "readiness_fingerprint",
     "selected_scope_stories",
+    "sprint_capacity_fit_locked",
+    "sprint_planning_candidates",
     "story_dependency_source_fingerprint",
 ]

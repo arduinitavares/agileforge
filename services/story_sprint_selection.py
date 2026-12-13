@@ -35,7 +35,7 @@ from workflow.fingerprints import canonical_hash, canonical_json
 
 type SprintSelectionState = Literal["unselected", "selected", "deferred"]
 type StructuralEligibilityStatus = Literal["eligible", "ineligible", "stale"]
-type StorySprintSelectionIntent = Literal["select", "remove", "defer"]
+type StorySprintSelectionIntent = Literal["select", "remove", "defer", "retain"]
 type Sha256Fingerprint = Annotated[
     str,
     Field(pattern=r"^sha256:[0-9a-f]{64}$"),
@@ -48,6 +48,7 @@ _STALE_SELECTION_STATE = "STALE_SELECTION_STATE"
 _ELIGIBILITY_REQUIRED = "STORY_STRUCTURAL_ELIGIBILITY_REQUIRED"
 _INTENT_STATE: dict[StorySprintSelectionIntent, SprintSelectionState] = {
     "select": "selected",
+    "retain": "selected",
     "remove": "unselected",
     "defer": "deferred",
 }
@@ -144,7 +145,7 @@ class StorySprintSelectionEventMetadata(FrozenModel):
     def require_select_evidence(self) -> Self:
         """Bind every persisted Select action to observed eligible evidence."""
         if (
-            self.action == "select"
+            self.action in {"select", "retain"}
             and self.observed_eligibility_evidence_fingerprint is None
         ):
             message = "Select event must bind eligibility evidence."
@@ -532,7 +533,8 @@ def _selection_facts(
             metadata.previous_state != previous.selection_state
             or metadata.previous_state_fingerprint != previous.state_fingerprint
             or metadata.new_state != expected_new_state
-            or metadata.new_state == metadata.previous_state
+            or (metadata.new_state == metadata.previous_state)
+            != (metadata.action == "retain")
         ):
             message = "Story selection event transition chain is invalid."
             raise StorySprintSelectionIntegrityError(message)
@@ -687,7 +689,7 @@ def apply_story_sprint_selection_in_session(
         session,
         story=story,
     )
-    if request.intent == "select":
+    if request.intent in {"select", "retain"}:
         try:
             evidence = require_story_ready_for_sprint(session, story=story)
         except StoryValidationReadinessError as error:
@@ -698,7 +700,12 @@ def apply_story_sprint_selection_in_session(
             ) from error
         observed_evidence_fingerprint = canonical_hash(evidence.model_dump(mode="json"))
     new_state = _INTENT_STATE[request.intent]
-    if new_state == current.selection_state:
+    # An explicit Keep in a reviewed capacity fit renews the selection identity.
+    # A repeated ordinary Select is still a no-op.
+    if request.intent == "retain" and current.selection_state != "selected":
+        message = "A capacity fit can only retain an already selected Story."
+        raise StorySprintSelectionMutationError(_STALE_SELECTION_STATE, message)
+    if new_state == current.selection_state and request.intent != "retain":
         return current
     if (
         receipt is None
@@ -765,11 +772,7 @@ def apply_story_sprint_selection_with_receipt_in_session(
     session: Session,
     request: StorySprintSelectionRequest,
 ) -> StorySprintSelectionFact:
-    """Write a test-owned selection transition with a real completed receipt.
-
-    This narrow caller-session helper exists for fixture setup that needs the
-    same durable event anchor as the production application boundary.
-    """
+    """Record a selection transition and its receipt in the caller's transaction."""
     started_at = datetime.now(tz=UTC)
     receipt = WorkflowTransitionReceipt(
         request_kind="apply_story_sprint_selection",

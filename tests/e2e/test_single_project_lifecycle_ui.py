@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -257,6 +257,9 @@ class FakeLifecycle:
     stories: list[JsonValue] = field(default_factory=list)
     story_dependencies: list[JsonValue] = field(default_factory=list)
     sprint_candidates: list[JsonValue] = field(default_factory=list)
+    capacity_fit_previews: dict[int, JsonObject] = field(default_factory=dict)
+    capacity_fit_requests: list[JsonObject] = field(default_factory=list)
+    capacity_fit_stale: bool = False
     sprint_capacity: JsonObject = field(
         default_factory=lambda: {
             "status": "recommended",
@@ -412,7 +415,8 @@ class FakeLifecycle:
 
     def _dispatch(self, route: Route) -> tuple[int, JsonObject]:
         request = route.request
-        path = urlsplit(request.url).path
+        url = urlsplit(request.url)
+        path = url.path
         if path == "/api/projects":
             if request.method == "GET":
                 items: list[JsonValue] = [] if self.project is None else [self.project]
@@ -423,6 +427,8 @@ class FakeLifecycle:
         assert path.startswith(prefix), f"Unexpected API path: {path}"
         assert self.project is not None, "Project must exist before scoped reads."
         suffix = path.removeprefix(prefix)
+        if suffix == "/sprint/capacity-fit":
+            return self._capacity_fit_response(route, url.query)
         if request.method == "GET":
             if suffix == "/dashboard":
                 return self._dashboard_bundle_response()
@@ -433,6 +439,52 @@ class FakeLifecycle:
             self._request_body(route),
             dict(request.headers),
         )
+
+    def _capacity_fit_response(
+        self, route: Route, query: str
+    ) -> tuple[int, JsonObject]:
+        if route.request.method == "GET":
+            capacity = int(parse_qs(query)["max_story_points"][0])
+            preview = self.capacity_fit_previews.get(capacity)
+            return _HTTP_OK, self._success(
+                preview
+                or {
+                    "project_id": _PROJECT_ID,
+                    "max_story_points": capacity,
+                    "status": "unavailable",
+                    "message": "Current reviewed capacity fit is unavailable.",
+                }
+            )
+        body = self._request_body(route)
+        self.capacity_fit_requests.append(body)
+        if self.capacity_fit_stale:
+            return _HTTP_CONFLICT, {
+                "detail": {
+                    "errors": [
+                        {
+                            "code": "SPRINT_CAPACITY_FIT_STALE",
+                            "message": "The selected scope changed. Review the fit.",
+                        }
+                    ]
+                },
+            }
+        preview = self.capacity_fit_previews[cast("int", body["max_story_points"])]
+        assert body["expected_fingerprint"] == preview["fingerprint"]
+        deferred = {
+            story["story_id"] for story in cast("list[JsonObject]", preview["deferred"])
+        }
+        self.dependency_selected_story_ids = [
+            cast("int", story["story_id"])
+            for story in cast("list[JsonObject]", preview["recommended"])
+        ]
+        for story in cast("list[JsonObject]", self.sprint_candidates):
+            if story["story_id"] in deferred:
+                story["sprint_selection_state"] = "deferred"
+            story["dependency_safe"] = False
+            story["sprint_candidate"] = False
+        self.sprint_candidates = []
+        self.position_override = _delivery_position([])
+        return _HTTP_OK, self._success(preview)
 
     def _get_response(self, suffix: str) -> tuple[int, JsonObject]:
         response: tuple[int, JsonObject] | None = None
@@ -484,6 +536,13 @@ class FakeLifecycle:
             )
         elif suffix == "/position":
             response = _HTTP_OK, self.position_envelope()
+        elif suffix == "/provider-activity":
+            response = (
+                _HTTP_OK,
+                self._success(
+                    {"project_id": _PROJECT_ID, "settled": False, "calls": []}
+                ),
+            )
         elif suffix == "/sprint/status":
             response = self._sprint_status_response()
         else:
@@ -4464,13 +4523,40 @@ def test_review_evidence_is_rendered_before_decision_controls() -> None:
     assert "visiblePlanningReview" not in source
 
 
-def test_dashboard_sends_machine_binding_outside_semantic_body() -> None:
+def test_dashboard_sends_machine_binding_outside_semantic_body(
+    dashboard_harness: DashboardHarness,
+) -> None:
     """Keep review guard values in headers instead of semantic JSON."""
-    source = _PROJECT_JS.read_text(encoding="utf-8")
+    instance = "backlog_item:PBI-000001"
+    fake = _delivery_ready_fake([_story_generation_action("backlog_item:PBI-000002")])
+    fake.planning_review_overrides["/story/reviews"] = {
+        "items": [_story_review(instance)]
+    }
+    context, page = _open_project_page(dashboard_harness, fake)
+    try:
+        page.locator(
+            '[data-planning-review="story"][data-review-decision="feedback"]'
+        ).click()
+        rationale = "Clarify the acceptance criteria."
+        page.locator("#human-action-rationale").fill(rationale)
+        request_id = str(uuid4())
+        page.evaluate("(id) => { crypto.randomUUID = () => id; }", request_id)
+        with page.expect_request("**/api/projects/1/story/decide") as pending:
+            page.locator("#human-action-submit").click()
 
-    assert "X-AgileForge-Expected-Decision" in source
-    assert "X-AgileForge-Expected-Instance" in source
-    assert "body: JSON.stringify(semanticMutationPayload(fields))" in source
+        request = pending.value
+        assert request.method == "POST"
+        headers = request.headers
+        assert headers["x-agileforge-expected-decision"] == f"decision-{instance}"
+        assert headers["x-agileforge-expected-instance"] == instance
+        assert request.post_data_json == {
+            "idempotency_key": f"dashboard-{request_id}",
+            "actor": "dashboard-ui",
+            "decision": "feedback",
+            "rationale": rationale,
+        }
+    finally:
+        context.close()
 
 
 def test_dashboard_live_surface_has_no_retired_stage_or_copy() -> None:
@@ -6533,6 +6619,117 @@ def test_first_sprint_capacity_requires_manual_positive_integer(
     context.close()
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_sprint_capacity_fit_reviews_deferrals_before_one_atomic_apply(
+    dashboard_harness: DashboardHarness, stale: bool
+) -> None:
+    """Edit, dismiss, and apply a server-chosen cohort without generating a plan."""
+    fake = _delivery_ready_fake([_sprint_generation_action()])
+    _seed_progressive_stories(fake, 101, 102)
+    for story in cast("list[JsonObject]", fake.stories):
+        story.update(
+            sprint_selection_state="selected",
+            dependency_safe=True,
+            sprint_candidate=True,
+        )
+    fake.sprint_candidates = list(fake.stories)
+    archived = cast("JsonObject", fake.stories[0]) | {
+        "story_id": 103,
+        "source_story_item_id": "US-003",
+        "status": "Done",
+        "is_superseded": True,
+        "sprint_candidate": False,
+    }
+    fake.stories.append(archived)
+    fake.dependency_selected_story_ids = [101, 102]
+    fake.capacity_fit_stale = stale
+    fingerprint = _fingerprint("e")
+    high_rank: JsonObject = {
+        "story_id": 101,
+        "story_item_id": "US-001",
+        "backlog_item_id": "PBI-000001",
+        "title": "Requires the larger prerequisite",
+        "story_points": 3,
+    }
+    prerequisite: JsonObject = {
+        "story_id": 102,
+        "story_item_id": "US-002",
+        "backlog_item_id": "PBI-000002",
+        "title": "Retain the prerequisite",
+        "story_points": 5,
+    }
+    fake.capacity_fit_previews = {
+        6: {
+            "project_id": _PROJECT_ID,
+            "max_story_points": 6,
+            "status": "fit",
+            "selected_story_points": 8,
+            "recommended_story_points": 5,
+            "recommended": [prerequisite],
+            "deferred": [high_rank],
+            "fingerprint": fingerprint,
+        },
+        4: {
+            "project_id": _PROJECT_ID,
+            "max_story_points": 4,
+            "status": "empty",
+            "selected_story_points": 8,
+            "recommended_story_points": 0,
+            "recommended": [],
+            "deferred": [high_rank, prerequisite],
+            "fingerprint": _fingerprint("f"),
+        },
+    }
+    context, page = _open_project_page(dashboard_harness, fake)
+    try:
+        capacity = page.get_by_label("Maximum story points")
+        capacity.fill("6")
+        recommendation = page.locator("[data-sprint-capacity-recommendation]")
+        expect(recommendation).to_contain_text("5 of 6 points")
+        expect(recommendation).to_contain_text("Keep selected")
+        expect(recommendation).to_contain_text("Retain the prerequisite")
+        expect(recommendation).to_contain_text("Defer")
+        expect(recommendation).to_contain_text("Requires the larger prerequisite")
+        recommendation.get_by_role("button", name="Dismiss").click()
+        expect(
+            recommendation.get_by_role("button", name="Apply capacity fit")
+        ).to_have_count(0)
+        assert fake.capacity_fit_requests == []
+
+        capacity.fill("4")
+        expect(recommendation).to_contain_text("No dependency-safe selection fits")
+        expect(
+            recommendation.get_by_role("button", name="Apply capacity fit")
+        ).to_have_count(0)
+        capacity.fill("6")
+        recommendation.get_by_role("button", name="Apply capacity fit").click()
+
+        if stale:
+            expect(recommendation).to_contain_text("The selected scope changed")
+            expect(
+                recommendation.get_by_role("button", name="Apply capacity fit")
+            ).to_have_count(0)
+            assert len(fake.sprint_candidates) == 2  # noqa: PLR2004
+        else:
+            expect(page.locator("#sprint-capacity-fit-notice")).to_contain_text(
+                "5 of 6 points selected. Confirm dependencies for the updated scope"
+            )
+            expect(
+                page.get_by_role("button", name="Generate Sprint plan")
+            ).to_have_count(0)
+            assert fake.sprint_candidates == []
+        assert len(fake.capacity_fit_requests) == 1
+        assert archived["dependency_safe"] is True
+        request = fake.capacity_fit_requests[0]
+        assert request["expected_fingerprint"] == fingerprint
+        assert request["max_story_points"] == 6  # noqa: PLR2004
+        assert request["actor"] == "dashboard-ui"
+        assert fake.delivery_requests == []
+        assert fake.sprint_selection_requests == []
+    finally:
+        context.close()
+
+
 def test_sprint_generation_posts_a_trimmed_named_team_override(
     dashboard_harness: DashboardHarness,
 ) -> None:
@@ -7026,6 +7223,58 @@ def test_completed_sprint_next_scope_confirms_only_the_projected_future_story(
         body for suffix, body in fake.delivery_requests if suffix == "/sprint/generate"
     ]
 
+    context.close()
+
+
+def test_story_stage_keeps_delivered_work_read_only_and_corrects_future_work(
+    dashboard_harness: DashboardHarness,
+) -> None:
+    """Open the historical archive and the future Story correction dialog."""
+    future = _story_correction_action("backlog_item:PBI-000002")
+    fake = _delivery_ready_fake([future])
+    _seed_progressive_stories(fake, 101, 102)
+    delivered = cast("JsonObject", fake.stories[0])
+    delivered.update({"status": "Done", "sprint_selection_state": "selected"})
+    sibling = cast("JsonObject", fake.stories[1]) | {
+        "story_id": 103,
+        "source_story_item_id": "US-003",
+        "backlog_item_id": "PBI-000001",
+    }
+    fake.stories.append(sibling)
+    position = _non_contiguous_story_position(future, future)
+    decisions = cast("list[JsonObject]", position["decisions"])
+    reason = (
+        "This Story set includes delivered work. Use a new Backlog item for changes."
+    )
+    decisions[0].update(
+        {
+            "instance_key": "backlog_item:PBI-000001",
+            "category": "blocked",
+            "reason_code": "STORY_REPLACEMENT_DELIVERED",
+            "recommendation_kind": "required",
+            "blockers": [{"code": "STORY_REPLACEMENT_DELIVERED", "message": reason}],
+        }
+    )
+    position["_actions"] = [future]
+    fake.position_override = position
+
+    context, page = _open_project_page(dashboard_harness, fake)
+    _select_workspace_stage(page, 7)
+    archive = page.locator('[data-completed-stories-archive="true"]')
+    archive.get_by_text("Completed Stories Archive (1 story)").click()
+    expect(archive.get_by_text("PBI-000001")).to_be_visible()
+    expect(page.locator('[data-story-selection-id="101"]')).to_have_count(0)
+    expect(
+        page.locator(
+            '[data-story-selection-id="103"][data-story-selection-intent="select"]'
+        )
+    ).to_be_enabled()
+    expect(
+        page.get_by_role("button", name="Correct Stories for PBI-000001")
+    ).to_have_count(0)
+    expect(page.get_by_text(reason, exact=False).last).to_be_visible()
+    page.get_by_role("button", name="Correct Stories for PBI-000002").click()
+    expect(page.locator("#human-action-dialog")).to_be_visible()
     context.close()
 
 
@@ -8319,5 +8568,68 @@ def test_issue_271_current_roadmap_progress_survives_historical_sprint_inspectio
             path=str(tmp_path / "issue-271-current-roadmap-progress.png"),
             full_page=True,
         )
+    finally:
+        context.close()
+
+
+def test_provider_retry_progress_in_pending_panel(
+    dashboard_harness: DashboardHarness,
+) -> None:
+    """Show provider activity only while the exact dashboard mutation is pending."""
+    action = _story_generation_action("backlog_item:PBI-000001")
+    fake = _delivery_ready_fake([action])
+    context, page = _open_project_page(dashboard_harness, fake)
+    pending: list[Route] = []
+    progress_calls: list[str] = []
+    retry_scheduled = False
+    canary = "private raw provider response"
+
+    def activity_read(route: Route) -> None:
+        key = route.request.headers["x-agileforge-activity-key"]
+        progress_calls.append(key)
+        call: JsonObject = {
+            "activity_id": 99,
+            "state": "retry_scheduled" if retry_scheduled else "sending",
+            "try_ordinal": 1,
+            "max_attempts": 3,
+            "next_eligible_retry_at": "2026-12-12T12:00:05Z",
+            "selected_delay_seconds": 4,
+            "outcome": None,
+            "message": canary,
+        }
+        route.fulfill(
+            json={
+                "status": "success",
+                "data": {"project_id": _PROJECT_ID, "settled": False, "calls": [call]},
+            }
+        )
+
+    def hold_mutation(route: Route) -> None:
+        pending.append(route)
+
+    context.route("**/api/projects/1/story/generate", hold_mutation)
+    context.route("**/api/projects/1/provider-activity", activity_read)
+    try:
+        page.locator(
+            '[data-delivery-action-instance="backlog_item:PBI-000001"] button'
+        ).click()
+        dialog = page.locator("#human-action-dialog")
+        expect(dialog).to_be_visible()
+        dialog.locator("#human-action-submit").click()
+        expect(dialog).to_be_hidden()
+        status = page.locator("#provider-activity-status")
+        expect(status).to_have_text("Attempt 1 of 3 · Waiting for provider.")
+        expect(status).to_be_visible()
+        retry_scheduled = True
+        expect(status).to_contain_text("Waiting for provider retry. Eligible at")
+        expect(status).not_to_contain_text(canary)
+        (mutation,) = pending
+        key = fake._request_body(mutation)["idempotency_key"]
+        assert set(progress_calls) == {key}
+
+        fake.handle(mutation)
+        expect(status).to_be_hidden()
+        expect(status).to_have_text("")
+        assert fake.api_errors == []
     finally:
         context.close()

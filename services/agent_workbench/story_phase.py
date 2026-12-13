@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from sqlmodel import Session, col, select
 
 from models.core import Sprint, SprintStory, UserStory
-from models.enums import StoryStatus
+from models.enums import SprintStatus, StoryStatus
 from models.workflow import (
     BacklogArtifact,
     RoadmapArtifact,
@@ -53,6 +53,7 @@ from services.story_dependency_lifecycle import (
     invalidate_story_dependents_for_replacement_in_session,
 )
 from services.story_rank import parse_story_rank
+from workflow.contracts import STORY_REPLACEMENT_DELIVERED
 from workflow.fingerprints import canonical_hash, canonical_json
 
 if TYPE_CHECKING:
@@ -68,6 +69,52 @@ _STORY_POINTS: dict[str, int] = STORY_POINTS_BY_EFFORT
 
 class StoryAcceptanceValidationError(ValueError):
     """An unexpected structural-evidence failure aborting Story acceptance."""
+
+
+class StoryReplacementDeliveredError(ValueError):
+    """A Story set has a live row pinned to completed Sprint delivery."""
+
+    def __init__(self) -> None:
+        super().__init__(STORY_REPLACEMENT_DELIVERED.message)
+
+
+def require_story_replacement_open_in_session(
+    session: Session,
+    *,
+    project_id: int,
+    backlog_artifact_id: int,
+    backlog_item_id: str,
+) -> None:
+    """Check the entire replacement unit, including siblings and accepted ancestors."""
+    delivered = session.exec(
+        select(col(UserStory.story_id))
+        .join(
+            StoryArtifact,
+            col(StoryArtifact.story_artifact_id)
+            == col(UserStory.source_story_artifact_id),
+        )
+        .join(
+            StoryArtifactDecision,
+            col(StoryArtifactDecision.story_artifact_id)
+            == col(StoryArtifact.story_artifact_id),
+        )
+        .join(SprintStory, col(SprintStory.story_id) == col(UserStory.story_id))
+        .join(Sprint, col(Sprint.sprint_id) == col(SprintStory.sprint_id))
+        .where(
+            col(UserStory.project_id) == project_id,
+            col(StoryArtifact.project_id) == project_id,
+            col(StoryArtifact.source_backlog_artifact_id) == backlog_artifact_id,
+            col(StoryArtifact.backlog_item_id) == backlog_item_id,
+            col(StoryArtifactDecision.project_id) == project_id,
+            col(StoryArtifactDecision.decision) == "accepted",
+            col(UserStory.is_superseded).is_(False),
+            col(Sprint.project_id) == project_id,
+            col(Sprint.status) == SprintStatus.COMPLETED,
+        )
+        .limit(1)
+    ).first()
+    if delivered is not None:
+        raise StoryReplacementDeliveredError
 
 
 @dataclass(frozen=True)
@@ -501,6 +548,13 @@ def record_story_draft_in_session(
     inputs: RecordStoryDraftInput,
 ) -> StoryArtifact:
     """Append one complete immutable Story artifact and no operational rows."""
+    if inputs.supersedes_story_artifact_id is not None:
+        require_story_replacement_open_in_session(
+            session,
+            project_id=inputs.project_id,
+            backlog_artifact_id=inputs.source_backlog_artifact_id,
+            backlog_item_id=inputs.backlog_item_id,
+        )
     parent = _story_parent_context(
         session,
         project_id=inputs.project_id,
@@ -729,6 +783,13 @@ def record_story_decision_in_session(
         roadmap_artifact_fingerprint=artifact.roadmap_artifact_fingerprint,
     )
     if inputs.decision == "accepted":
+        if artifact.supersedes_story_artifact_id is not None:
+            require_story_replacement_open_in_session(
+                session,
+                project_id=artifact.project_id,
+                backlog_artifact_id=artifact.source_backlog_artifact_id,
+                backlog_item_id=artifact.backlog_item_id,
+            )
         content = _load_story_content(artifact, parent=parent)
     else:
         content, _sentinel_fields = _load_story_content_for_review(

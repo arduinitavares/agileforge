@@ -276,6 +276,7 @@ def test_jobs_invoke_locked_repository_surfaces(workflow: dict[str, object]) -> 
         "tests/test_dashboard_review_safety.mjs",
         "tests/test_dashboard_bundle.mjs",
         "tests/test_cockpit_action_synchronization.mjs",
+        "tests/test_provider_retry_ui.mjs",
         "tests/test_create_project_modal_required_fields.mjs",
         "tests/test_vision_interview_ui.mjs",
         "tests/test_product_goal_interview_ui.mjs",

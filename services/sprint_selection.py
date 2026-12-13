@@ -91,6 +91,56 @@ def select_sprint_story_rows(
     )
 
 
+def recommend_sprint_story_rows(
+    rows: list[dict[str, Any]], *, max_story_points: int
+) -> SprintSelectionResult:
+    """Fit reviewed candidates, whose remaining prerequisites must be candidates."""
+    by_id = _rows_by_story_id(rows)
+    candidate_ids = set(by_id)
+    if len(candidate_ids) != len(rows) or any(
+        not set(row.get("blocked_by_story_ids", ())).issubset(candidate_ids)
+        for row in rows
+    ):
+        raise SprintSelectionError(
+            code="SPRINT_SELECTION_DEPENDENCY_MISSING",
+            message="Sprint fitting requires complete candidate dependency evidence.",
+        )
+    ranked_rows = sorted(rows, key=lambda row: (row["priority"], row["story_id"]))
+    ranked_ids = [row["story_id"] for row in ranked_rows]
+    select_sprint_story_rows(rows, max_story_points=None, selected_story_ids=ranked_ids)
+
+    edges = _candidate_dependency_edges(rows)
+    selected: set[int] = set()
+    remaining = max_story_points
+    for story_id in ranked_ids:
+        additional: set[int] = set()
+        pending = [story_id]
+        while pending:
+            prerequisite = pending.pop()
+            if prerequisite not in selected and prerequisite not in additional:
+                additional.add(prerequisite)
+                pending.extend(edges[prerequisite])
+        cost = sum(_story_points(by_id[story_id]) for story_id in additional)
+        if cost <= remaining:
+            selected.update(additional)
+            remaining -= cost
+
+    if selected:
+        return select_sprint_story_rows(
+            ranked_rows,
+            max_story_points=max_story_points,
+            selected_story_ids=[
+                story_id for story_id in ranked_ids if story_id in selected
+            ],
+        )
+    return _result(
+        mode="capacity_fit",
+        selected_rows=[],
+        all_rows=ranked_rows,
+        policy=_SelectionPolicy(max_story_points=max_story_points),
+    )
+
+
 def require_exact_candidate_story_ids(
     *,
     candidate_story_ids: Iterable[int],
@@ -226,9 +276,9 @@ def _raise_capacity_blocked(
     raise SprintSelectionError(
         code="SPRINT_SELECTION_CAPACITY_BLOCKED",
         message=(
-            "The highest-priority dependency-closed story cohort exceeds the "
-            "explicit Sprint capacity. Increase --max-story-points or split "
-            "the story."
+            "The selected Stories exceed the explicit Sprint capacity. "
+            "Use sprint capacity-fit to preview a smaller selection, "
+            "or increase --max-story-points."
         ),
         details={
             "blocking_story_id": story_id,

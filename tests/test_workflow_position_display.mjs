@@ -1903,6 +1903,54 @@ test('Sprint generation requires a manually entered exact positive integer', asy
     assert.equal(context.sprintCapacityPoints(' 8 '), null);
 });
 
+test('Sprint capacity fit shows the server cohort and escapes Story labels', () => {
+    const context = loadFrontend();
+    const fit = {
+        status: 'fit', max_story_points: 6,
+        selected_story_points: 8, recommended_story_points: 5,
+        recommended: [{ story_id: 2, backlog_item_id: 'PBI-2', story_item_id: 'US-1', title: '<first>', story_points: 5 }],
+        deferred: [{ story_id: 1, backlog_item_id: 'PBI-1', story_item_id: 'US-1', title: 'Defer the dependent', story_points: 3 }],
+        fingerprint: `sha256:${'f'.repeat(64)}`,
+    };
+    const markup = context.sprintCapacityFitMarkup(fit);
+    assert.match(markup, /8 points selected/);
+    assert.match(markup, /5 of 6 points/);
+    assert.match(markup, /PBI-2.*US-1.*&lt;first&gt;/s);
+    assert.match(markup, /PBI-1.*Defer the dependent/s);
+    assert.match(markup, /Apply capacity fit/);
+    assert.doesNotMatch(markup, /<first>/);
+
+    const unavailable = context.sprintCapacityFitMarkup({ status: 'unavailable', message: 'Review dependencies.' });
+    assert.match(unavailable, /Review dependencies/);
+    assert.doesNotMatch(unavailable, /Apply capacity fit/);
+});
+
+test('late Sprint fit reads cannot replace the latest capacity recommendation', async () => {
+    const requests = [];
+    const context = loadFrontend((url) => new Promise((resolve) => requests.push({ url, resolve })));
+    vm.runInContext('selectedProjectId = 7', context);
+    const input = { value: '6' };
+    const panel = context.document.createElement();
+    const form = {
+        isConnected: true,
+        dataset: {},
+        querySelector: (selector) => selector.includes('recommendation') ? panel : input,
+    };
+    const stale = context.refreshSprintCapacityFit(form);
+    input.value = '4';
+    const latest = context.refreshSprintCapacityFit(form);
+    assert.match(requests[0].url, /max_story_points=6$/);
+    assert.match(requests[1].url, /max_story_points=4$/);
+    for (const [request, capacity] of [[requests[1], 4], [requests[0], 6]]) {
+        request.resolve({ ok: true, text: async () => JSON.stringify({ data: {
+            project_id: 7, max_story_points: capacity, status: 'empty', selected_story_points: 8,
+        } }) });
+        await (capacity === 4 ? latest : stale);
+    }
+    assert.match(panel.innerHTML, /4 maximum/);
+    assert.doesNotMatch(panel.innerHTML, /6 maximum/);
+});
+
 test('Sprint generation fails closed for unavailable capacity projections', async () => {
     const context = loadFrontend();
     const candidate = sprintCandidateStory();
@@ -2208,6 +2256,44 @@ test('initial, revision, and correction story actions render distinct intent', (
         appState,
     );
     assert.ok(correctionMarkup.includes('Correct Stories for PBI-000001: Provide arithmetic sum.'));
+});
+
+test('delivered Story correction shows the Backlog route and leaves future correction available', () => {
+    const context = loadFrontend();
+    const action = (id) => ({
+        node_id: 'planning.story.generate',
+        request_kind: 'record_story_draft',
+        instance_key: `backlog_item:${id}`,
+        endpoint: 'story/correct',
+    });
+    const completed = action('PBI-000001');
+    const future = action('PBI-000002');
+    const position = { decisions: [
+        {
+            ...completed,
+            category: 'blocked',
+            reason_code: 'STORY_REPLACEMENT_DELIVERED',
+            blockers: [{ code: 'STORY_REPLACEMENT_DELIVERED', message: 'This Story set includes delivered work. Use a new Backlog item for changes.' }],
+        },
+        {
+            ...future,
+            category: 'available',
+            reason_code: 'STORY_CORRECTION_AVAILABLE',
+            decision_fingerprint: `sha256:${'b'.repeat(64)}`,
+            fact_references: [{ fact_type: 'story', fact_id: '92', fingerprint: `sha256:${'a'.repeat(64)}` }],
+        },
+    ] };
+    const markup = context.deliveryPanelMarkup(position, {}, [future], {
+        storyDependencies: { stories: [
+            { story_id: 101, backlog_item_id: 'PBI-000001', source_story_item_id: 'US-001', is_closed: true },
+        ] },
+    });
+    assert.ok(markup.includes('Completed Stories Archive (1 story)'));
+    assert.ok(markup.includes('PBI-000001'));
+    assert.ok(markup.includes('Use a new Backlog item for changes.'));
+    assert.ok(!markup.includes('data-story-selection-id="101"'));
+    assert.ok(!markup.includes('Correct Stories for PBI-000001'));
+    assert.ok(markup.includes('Correct Stories for PBI-000002'));
 });
 
 test('unbuildable story correction renders locked state without an action button', () => {

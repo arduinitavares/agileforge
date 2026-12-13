@@ -56,6 +56,7 @@ from cli.production_state import (
     prepare_profile_parent,
     production_state_paths,
 )
+from cli.provider_progress import PROVIDER_PROGRESS_FD_ENV, relay_provider_progress
 from cli.repository_transfer import (
     RepositoryRelocation,
     RepositoryTransferError,
@@ -388,43 +389,45 @@ def _run_owned_cli_child(
     environment: Mapping[str, str],
     secret_values: tuple[str, ...],
 ) -> int:
-    process = subprocess.Popen(  # noqa: S603  # nosec B603
-        arguments,
-        cwd=cwd,
-        env=dict(environment),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
-    child = UIChild(process=PosixProcessGroup(process), port=0)
-    if process.stdout is None or process.stderr is None:  # pragma: no cover
-        message = "product CLI output pipes were not acquired"
-        raise ContainerRuntimeError(message)
-    stdout = bytearray()
-    stderr = bytearray()
-    overflow = threading.Event()
-    readers = (
-        threading.Thread(
-            target=_capture_child_output,
-            args=(process.stdout, stdout),
-            kwargs={"overflow": overflow, "child": child},
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_capture_child_output,
-            args=(process.stderr, stderr),
-            kwargs={"overflow": overflow, "child": child},
-            daemon=True,
-        ),
-    )
-    for reader in readers:
-        reader.start()
-    try:
-        exit_code = process.wait()
-    finally:
-        stop_ui(child)
+    with relay_provider_progress(secret_values) as progress_fd:
+        process = subprocess.Popen(  # noqa: S603  # nosec B603
+            arguments,
+            cwd=cwd,
+            env={**environment, PROVIDER_PROGRESS_FD_ENV: str(progress_fd)},
+            pass_fds=(progress_fd,),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        child = UIChild(process=PosixProcessGroup(process), port=0)
+        if process.stdout is None or process.stderr is None:  # pragma: no cover
+            message = "product CLI output pipes were not acquired"
+            raise ContainerRuntimeError(message)
+        stdout = bytearray()
+        stderr = bytearray()
+        overflow = threading.Event()
+        readers = (
+            threading.Thread(
+                target=_capture_child_output,
+                args=(process.stdout, stdout),
+                kwargs={"overflow": overflow, "child": child},
+                daemon=True,
+            ),
+            threading.Thread(
+                target=_capture_child_output,
+                args=(process.stderr, stderr),
+                kwargs={"overflow": overflow, "child": child},
+                daemon=True,
+            ),
+        )
         for reader in readers:
-            reader.join(timeout=5.0)
+            reader.start()
+        try:
+            exit_code = process.wait()
+        finally:
+            stop_ui(child)
+            for reader in readers:
+                reader.join(timeout=5.0)
     if any(reader.is_alive() for reader in readers):
         message = "product CLI output reader did not terminate"
         raise ContainerRuntimeError(message)

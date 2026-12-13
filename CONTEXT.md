@@ -98,6 +98,10 @@ Avoid: Sprint plan, release promise, persisted graph position.
 
 A reviewed vertical slice derived from accepted Roadmap and Backlog facts.
 Readiness and dependency decisions are durable facts.
+A Story delivered in a completed Sprint stays in execution history. Changes
+to delivered work require a new Backlog item. Correcting a Story set replaces
+the whole accepted set, so a single delivered Story locks replacement of that
+set even when other Stories in it remain undelivered.
 
 Avoid: Backlog requirement, Task.
 

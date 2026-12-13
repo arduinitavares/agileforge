@@ -102,6 +102,7 @@ class WorkflowErrorCode(StrEnum):
     STALE_POSITION = "STALE_POSITION"
     TRANSITION_NOT_AVAILABLE = "TRANSITION_NOT_AVAILABLE"
     WORKFLOW_FACT_CONFLICT = "WORKFLOW_FACT_CONFLICT"
+    STORY_REPLACEMENT_DELIVERED = "STORY_REPLACEMENT_DELIVERED"
     STORY_DEPENDENCY_IDENTITY_CHANGED = "STORY_DEPENDENCY_IDENTITY_CHANGED"
     HISTORICAL_DEPENDENCY_NOT_ELIGIBLE = "HISTORICAL_DEPENDENCY_NOT_ELIGIBLE"
     ATTEMPT_OBSOLETE = "ATTEMPT_OBSOLETE"
@@ -204,6 +205,14 @@ class WorkflowError(FrozenModel):
     code: WorkflowErrorCode
     message: str
     blockers: tuple[Blocker, ...] = ()
+
+
+STORY_REPLACEMENT_DELIVERED: WorkflowError = WorkflowError(
+    code=WorkflowErrorCode.STORY_REPLACEMENT_DELIVERED,
+    message=(
+        "This Story set includes delivered work. Use a new Backlog item for changes."
+    ),
+)
 
 
 class TransitionResult(FrozenModel):

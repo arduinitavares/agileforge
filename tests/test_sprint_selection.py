@@ -262,6 +262,59 @@ def test_manual_selection_blocks_explicit_capacity_overflow() -> None:
     assert exc_info.value.details["max_story_points"] == 5  # noqa: PLR2004
 
 
+@pytest.mark.parametrize(
+    ("capacity", "chosen"),
+    [(8, [4, 3, 1, 2]), (7, [4, 3, 1]), (4, [5, 4]), (1, [])],
+)
+def test_capacity_fit_prioritizes_dependency_closed_cohorts(
+    capacity: int, chosen: list[int]
+) -> None:
+    """Find transitive prerequisites, reuse them, and break rank ties by ID."""
+    from services.sprint_selection import recommend_sprint_story_rows  # noqa: PLC0415
+
+    rows = [
+        {**_row(2, 101, 2), "blocked_by_story_ids": [3]},
+        _row(4, 301, 2),
+        {**_row(1, 101, 2), "blocked_by_story_ids": [3]},
+        _row(5, 102, 2),
+        {**_row(3, 401, 2), "blocked_by_story_ids": [4]},
+    ]
+    result = recommend_sprint_story_rows(rows, max_story_points=capacity)
+    assert result.selected_story_ids == chosen
+    assert result.story_points_used == 2 * len(chosen)
+    assert set(result.excluded_story_ids) == {1, 2, 3, 4, 5} - set(chosen)
+    if chosen:
+        validated = select_sprint_story_rows(
+            rows,
+            max_story_points=capacity,
+            selected_story_ids=chosen,
+        )
+        assert validated.selected_story_ids == chosen
+
+
+@pytest.mark.parametrize(
+    ("prerequisites", "code"),
+    [
+        ([2], "SPRINT_SELECTION_DEPENDENCY_CYCLE"),
+        ([9], "SPRINT_SELECTION_DEPENDENCY_MISSING"),
+    ],
+)
+def test_capacity_fit_rejects_invalid_dependency_evidence(
+    prerequisites: list[int], code: str
+) -> None:
+    """Invalid evidence cannot yield an applicable fit even if it would be deferred."""
+    from services.sprint_selection import recommend_sprint_story_rows  # noqa: PLC0415
+
+    rows = [
+        _row(3, 101, 1),
+        {**_row(1, 102, 5), "blocked_by_story_ids": prerequisites},
+        {**_row(2, 103, 5), "blocked_by_story_ids": [1]},
+    ]
+    with pytest.raises(SprintSelectionError) as failure:
+        recommend_sprint_story_rows(rows, max_story_points=1)
+    assert failure.value.code == code
+
+
 def test_manual_selection_raises_structured_error_for_missing_story_id() -> None:
     """Verify manual mode reports invalid selected_story_ids with details."""
     rows = [_row(1, 101, 2), _row(2, 102, 3)]
@@ -730,6 +783,7 @@ def test_story_input_builds_feedback_context_from_host_canonical_prior_artifact(
     )
     session = Mock(spec=Session)
     session.get.return_value = prior
+    session.exec.return_value.first.return_value = None  # No delivered Story.
     session.exec.return_value.one_or_none.return_value = StoryArtifactDecision(
         project_id=3,
         story_artifact_id=7,

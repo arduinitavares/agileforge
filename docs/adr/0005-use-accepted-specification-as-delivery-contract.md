@@ -53,6 +53,14 @@ does not create or mutate operational Stories. Accepting its exact artifact
 atomically creates new Story rows; feedback or rejection leaves the prior
 accepted rows untouched. Accepted replacement is resolved through transitive
 artifact ancestry, including feedback or rejected intermediate drafts.
+Replacement is unavailable when any Story it would displace belongs to a
+completed Sprint. This also prevents acceptance of a replacement drafted
+before delivery. Changes to delivered work require a new Backlog item.
+An undeliverable replacement draft remains in history without blocking the
+next Sprint, Product Goal resolution, or a Specification amendment. Eligible
+undelivered siblings remain selectable with the usual dependency checks.
+Accepted Story and Sprint histories remain readable, including successors
+accepted before this rule.
 
 The same boundary applies to Sprint planning. A draft persists only the
 immutable plan artifact; accepting it atomically creates or replaces the

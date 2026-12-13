@@ -83,6 +83,7 @@ from services.application import (
     BacklogCorrectionRequest,
     DeliveryActionInputService,
     DeliveryActionRequest,
+    StorySetCorrectionRequest,
 )
 from services.contracts.backlog import (
     BacklogAgentOutput,
@@ -119,6 +120,7 @@ from tests.test_create_user_story import (
     _record_accepted_legacy_story,
     _seed_story_parent,
 )
+from tests.workflow.execution_retry_support import complete_fixture_story_sprint
 from tests.workflow.lifecycle_fixtures import seed_accepted_specification
 from tests.workflow.test_planning_transitions import _seed_accepted_backlog
 from utils.agileforge_spec_profile_v2 import SpecificationPayload
@@ -1947,6 +1949,31 @@ def test_story_set_correction_runner_completes_with_its_start_authority(
     )
 
     assert correction.ok is True
+    request = StorySetCorrectionRequest(
+        project_id=system.project_id,
+        instance_key="backlog_item:PBI-000001",
+        expected_decision_fingerprint=correction_decision.decision_fingerprint,
+        accepted_story_artifact_id=source_id,
+        accepted_story_artifact_fingerprint=source_fingerprint,
+        idempotency_key="issue-228-story-correction",
+        actor="operator@example.com",
+        correlation_id="issue-228-story-correction",
+    )
+    application = AgileForgeApplication(
+        workflow_domain=system.domain,
+        delivery_action_input=DeliveryActionInputService(engine=engine),
+    )
+    replay = application.correct_story_set(request)
+    assert replay.ok
+    assert replay.replayed
+    with Session(engine) as session:
+        story_id = session.exec(select(col(UserStory.story_id))).one()
+        assert story_id is not None
+    complete_fixture_story_sprint(engine, system.project_id, story_id)
+    blocked = application.correct_story_set(request)
+    assert not blocked.ok
+    assert blocked.error is not None
+    assert blocked.error.code is WorkflowErrorCode.STORY_REPLACEMENT_DELIVERED
     assert leaf.calls == ["provider", "provider"]
     with Session(engine) as session:
         artifacts = session.exec(

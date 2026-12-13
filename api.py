@@ -11,7 +11,8 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Literal, Self, TypedDict, cast
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import Path as ApiPath
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from git import Git
@@ -72,6 +73,7 @@ from services.application import (
     planning_action_decision_is_transportable,
     production_application,
 )
+from services.contracts.provider_retry import ProviderAuditError
 from services.contracts.specification_source import (
     SPECIFICATION_SOURCE_MAX_BUNDLE_BYTES,
     SPECIFICATION_SOURCE_MAX_DOCUMENT_BYTES,
@@ -81,6 +83,7 @@ from services.specification_source_registration import (
     SpecificationSourceRegistrationError,
     SpecificationSourceRegistrationErrorCode,
 )
+from services.sprint_capacity_fit import SprintCapacityFitRequest
 from services.vision_evidence import VisionEvidenceCollectionError
 from utils.platform_support import require_linux
 from utils.runtime_controls import UI_LAUNCH_NONCE_ENV
@@ -100,6 +103,7 @@ from workflow.contracts import (
 )
 
 _FRONTEND_ROOT = files("frontend")
+_MAX_IDEMPOTENCY_KEY_LENGTH = 200
 
 
 @asynccontextmanager
@@ -158,7 +162,7 @@ class MutationApiRequest(BaseModel):
     """Strict transport metadata shared by semantic mutations."""
 
     model_config = ConfigDict(extra="forbid")
-    idempotency_key: str = Field(min_length=1, max_length=200)
+    idempotency_key: str = Field(min_length=1, max_length=_MAX_IDEMPOTENCY_KEY_LENGTH)
     actor: str = Field(min_length=1, max_length=200)
     correlation_id: str | None = Field(default=None, min_length=1)
 
@@ -361,6 +365,15 @@ class StorySprintSelectionApiRequest(MutationApiRequest):
             message = "Selection audit metadata must be nonblank."
             raise ValueError(message)
         return value
+
+
+class SprintCapacityFitApiRequest(MutationApiRequest):
+    """Apply the exact capacity fit already shown to the operator."""
+
+    max_story_points: Annotated[int, Field(strict=True, gt=0)]
+    expected_fingerprint: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    actor: str = Field(min_length=1, max_length=200, pattern=r"\S")
+    correlation_id: Annotated[str, Field(pattern=r"\S")] | None = None
 
 
 class StoryReadinessRepairApiRequest(MutationApiRequest):
@@ -961,6 +974,31 @@ def get_project_position(project_id: int) -> dict[str, object]:
     }
 
 
+@app.get("/api/projects/{project_id}/provider-activity")
+def get_provider_activity(
+    project_id: int,
+    response: Response,
+    idempotency_key: Annotated[
+        str | None, Header(alias="X-AgileForge-Activity-Key")
+    ] = None,
+) -> dict[str, object]:
+    """Read progress for the exact submitted Project action."""
+    if not idempotency_key or len(idempotency_key) > _MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise HTTPException(status_code=400, detail="A valid activity key is required.")
+    try:
+        snapshot = _application().provider_activity(
+            project_id=project_id, idempotency_key=idempotency_key
+        )
+    except ProviderAuditError:
+        raise HTTPException(
+            status_code=503, detail="Provider activity is unavailable."
+        ) from None
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    response.headers["Cache-Control"] = "no-store"
+    return {"status": "success", "data": snapshot.model_dump(mode="json")}
+
+
 _DASHBOARD_SLOT_NAMES: tuple[str, ...] = (
     "project",
     "position",
@@ -1476,6 +1514,35 @@ def get_story(story_id: int) -> dict[str, object]:
 def get_sprint_candidates(project_id: int) -> dict[str, object]:
     """Return durable Sprint candidate Story facts."""
     return _read_payload(_application().reads.sprint_candidates(project_id=project_id))
+
+
+@app.get("/api/projects/{project_id}/sprint/capacity-fit")
+def get_sprint_capacity_fit(
+    project_id: int, max_story_points: Annotated[int, Query(gt=0)]
+) -> dict[str, object]:
+    """Preview fitting the current selected Stories to an explicit capacity."""
+    return _read_payload(
+        _application().sprint_capacity_fit(
+            project_id=project_id, max_story_points=max_story_points
+        )
+    )
+
+
+@app.post("/api/projects/{project_id}/sprint/capacity-fit")
+def apply_project_sprint_capacity_fit(
+    project_id: Annotated[int, ApiPath(gt=0)], req: SprintCapacityFitApiRequest
+) -> dict[str, object]:
+    """Atomically apply the reviewed capacity fit to the selected scope."""
+    return _read_payload(
+        _application().apply_sprint_capacity_fit(
+            SprintCapacityFitRequest(
+                project_id=project_id,
+                max_story_points=req.max_story_points,
+                expected_fingerprint=req.expected_fingerprint,
+                **_metadata(req),
+            )
+        )
+    )
 
 
 @app.get("/api/projects/{project_id}/sprint/history")
