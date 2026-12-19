@@ -30,6 +30,7 @@ jobs:
         /AGENTS.md
         /docs/adr/*.md
         /CONTEXT.md
+        /docs/agents/domain.md
         /pyproject.toml
         /api.py
         /agile_sqlmodel.py
@@ -50,6 +51,8 @@ jobs:
         !/**/dist/**
         !/**/*secret*
         !/**/*credential*
+        !/**/*secret*/**
+        !/**/*credential*/**
         !/**/test_data/**
         !/**/artifacts/**
         !/**/private/**
