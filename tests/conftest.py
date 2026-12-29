@@ -139,7 +139,13 @@ def patch_get_engine_globally(
         with engine_lock:
             return cast("Engine", request.getfixturevalue("engine"))
 
-    # Consumers look up the getter on each request, even after a late import.
+    # A composed application retains its engine. Keep the cache within a test
+    # without importing the application for suites that never use it.
+    if "services.application" in sys.modules:
+        from services.application import production_application  # noqa: PLC0415
+
+        production_application.cache_clear()
+
     monkeypatch.setattr(agile_sqlmodel, "get_engine", get_test_engine)
     monkeypatch.setattr(model_db, "get_engine", get_test_engine)
 
