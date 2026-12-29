@@ -185,7 +185,7 @@ def test_uncaptured_checks_keep_inherited_output(
     )
     assert result.exit_code == 0
     assert result.stdout == result.stderr == ""
-    assert capfd.readouterr().out == "visible\n"
+    assert capfd.readouterr().out in {"visible\n", "visible\r\n"}
 
 
 @_real_capture
