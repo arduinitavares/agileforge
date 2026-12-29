@@ -253,6 +253,21 @@ leave affected callers uncertain. Follow the separate operator acceptance
 checklist when real provider or product acceptance is needed; this gate does not
 perform those workflows.
 
+#### When several agents share a machine
+
+Agree on one full run for each clean commit and required environment. Before
+starting, check the coordinator’s status for that revision. For a run in
+progress, use its log to track progress and use the focused commands above
+for independent questions. Overlapping full suites on one emulated host have
+[caused launcher timeouts](https://github.com/arduinitavares/agileforge/issues/265#issuecomment-7667164530).
+
+The owner records the commit (`git rev-parse HEAD`), clean status, image ID,
+platform, command, exit status, stage timings and a private log path. Keep
+logs outside the checkout. Report a failed stage to the group before retrying.
+An exact matching result can cover the shared run. Changed code, a different
+required platform or missing evidence needs fresh validation. Keep independent
+reviews, CI and any separate acceptance or benchmark trials in place.
+
 ### Isolation and the optimization boundary
 
 The autouse database guard is installed for every test. Its getters request the
