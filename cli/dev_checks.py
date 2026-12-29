@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import codecs
+import io
+import os
+import selectors
 import subprocess  # nosec B404
 import time
 from dataclasses import dataclass
@@ -69,7 +73,7 @@ CHECK_STAGES: tuple[CheckStage, ...] = (
 
 @dataclass(frozen=True, slots=True)
 class CheckCommandResult:
-    """Raw result from one fixed-argv child command."""
+    """Exit status and optional diagnostic tails from one child command."""
 
     command: tuple[str, ...]
     exit_code: int
@@ -92,6 +96,28 @@ class CheckRunner(Protocol):
         ...
 
 
+def _read_tails(child: subprocess.Popen[str]) -> tuple[str, str]:
+    """Drain both pipes in the caller so an interrupt never has to join readers."""
+    tails = ["", ""]
+    with selectors.DefaultSelector() as selector:
+        for index, stream in enumerate((child.stdout, child.stderr)):
+            if not isinstance(stream, io.TextIOBase):
+                message = "Missing repository check text pipe."
+                raise TypeError(message)
+            decoder = codecs.getincrementaldecoder(stream.encoding)
+            text = io.IncrementalNewlineDecoder(decoder(errors="replace"), True)
+            selector.register(stream, selectors.EVENT_READ, (index, text))
+        while selector.get_map():
+            for key, _ in selector.select():
+                index, text = key.data
+                chunk = os.read(key.fd, 64 * 1024)
+                decoded = text.decode(chunk, final=not chunk)
+                tails[index] = (tails[index] + decoded)[-MAX_SUMMARY_CHARACTERS:]
+                if not chunk:
+                    selector.unregister(key.fd)
+    return tails[0], tails[1]
+
+
 @dataclass(frozen=True, slots=True)
 class SubprocessCheckRunner:
     """Run fixed quality commands through subprocess."""
@@ -105,20 +131,32 @@ class SubprocessCheckRunner:
         env: Mapping[str, str] | None = None,
     ) -> CheckCommandResult:
         """Run one stage, inheriting output unless capture was requested."""
-        completed = subprocess.run(  # noqa: S603  # nosec B603
+        environment = None if env is None else dict(env)
+        if not capture_output:
+            completed = subprocess.run(  # noqa: S603  # nosec B603
+                arguments, cwd=cwd, env=environment, check=False
+            )
+            return CheckCommandResult(command=arguments, exit_code=completed.returncode)
+
+        with subprocess.Popen(  # noqa: S603  # nosec B603
             arguments,
             cwd=cwd,
-            env=None if env is None else dict(env),
-            check=False,
-            capture_output=capture_output,
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-        )
-        return CheckCommandResult(
-            command=arguments,
-            exit_code=completed.returncode,
-            stdout=completed.stdout or "",
-            stderr=completed.stderr or "",
-        )
+            errors="replace",
+        ) as child:
+            try:
+                stdout, stderr = _read_tails(child)
+                exit_code = child.wait()
+            except BaseException:
+                child.kill()
+                child.wait()
+                raise
+            return CheckCommandResult(
+                command=arguments, exit_code=exit_code, stdout=stdout, stderr=stderr
+            )
 
 
 @dataclass(frozen=True, slots=True)

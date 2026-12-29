@@ -526,6 +526,32 @@ def test_archive_retired_label_scan_rejects_directory_member_paths(
 
 
 @pytest.mark.parametrize("archive_kind", ["wheel", "sdist"])
+def test_archive_scan_continues_after_binary_members(
+    tmp_path: Path, archive_kind: str
+) -> None:
+    """Keep checking later text members after a binary file and a match."""
+    entries = {
+        "data.bin": bytes([255]),
+        "first.txt": b"BroWn" + b"Field",
+        "last.txt": b"GreEn" + b"Field",
+    }
+    if archive_kind == "wheel":
+        archive = tmp_path / "agileforge.whl"
+        with zipfile.ZipFile(archive, "w") as wheel:
+            for name, content in entries.items():
+                wheel.writestr(name, content)
+    else:
+        archive = tmp_path / "agileforge.tar.gz"
+        with tarfile.open(archive, "w:gz") as sdist:
+            for name, content in entries.items():
+                member = tarfile.TarInfo(f"agileforge-0.1.0/{name}")
+                member.size = len(content)
+                sdist.addfile(member, io.BytesIO(content))
+    with pytest.raises(DistributionVerificationError, match=r"first\.txt, last\.txt"):
+        verify_archive_retired_labels_absent(archive)
+
+
+@pytest.mark.parametrize("archive_kind", ["wheel", "sdist"])
 def test_archive_retired_label_scan_rejects_utf8_file_content(
     tmp_path: Path,
     archive_kind: str,

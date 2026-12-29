@@ -21,7 +21,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
 REQUIRED_ARCHIVE_RESOURCES: frozenset[str] = frozenset(
     {
@@ -316,19 +316,17 @@ def _archive_members(archive: Path) -> set[str]:
     raise DistributionVerificationError(message)
 
 
-def _archive_text_members(archive: Path) -> tuple[tuple[str, bytes], ...]:
-    """Return regular archive members with distribution roots removed."""
+def _archive_text_members(archive: Path) -> Iterator[tuple[str, bytes]]:
+    """Read one regular file at a time, removing the source distribution root."""
     if archive.suffix == ".whl":
         with zipfile.ZipFile(archive) as package:
-            return tuple(
-                (info.filename, package.read(info))
-                for info in package.infolist()
-                if not info.is_dir()
-            )
+            for info in package.infolist():
+                if not info.is_dir():
+                    yield info.filename, package.read(info)
+        return
     if archive.name.endswith(".tar.gz"):
         with tarfile.open(archive, mode="r:gz") as package:
-            members: list[tuple[str, bytes]] = []
-            for member in package.getmembers():
+            for member in package:
                 if not member.isfile():
                     continue
                 parts = Path(member.name).parts
@@ -336,8 +334,9 @@ def _archive_text_members(archive: Path) -> tuple[tuple[str, bytes], ...]:
                     continue
                 extracted = package.extractfile(member)
                 if extracted is not None:
-                    members.append((Path(*parts[1:]).as_posix(), extracted.read()))
-            return tuple(members)
+                    with extracted:
+                        yield Path(*parts[1:]).as_posix(), extracted.read()
+        return
     message = f"unsupported distribution archive: {archive}"
     raise DistributionVerificationError(message)
 
@@ -353,10 +352,10 @@ def verify_archive_retired_labels_absent(archive: Path) -> None:
         if member_name in offenders:
             continue
         try:
-            content = raw_content.decode("utf-8")
+            content = raw_content.decode("utf-8").casefold()
         except UnicodeDecodeError:
             continue
-        if any(label in content.casefold() for label in _RETIRED_LABELS):
+        if any(label in content for label in _RETIRED_LABELS):
             offenders.append(member_name)
     if offenders:
         message = (
