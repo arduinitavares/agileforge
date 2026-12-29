@@ -175,27 +175,15 @@ def patch_get_engine_globally(
         with engine_lock:
             return cast("Engine", request.getfixturevalue("engine"))
 
-    # Patch the agile_sqlmodel module's get_engine function
+    # A composed application retains its engine. Keep the cache within a test
+    # without importing the application for suites that never use it.
+    if "services.application" in sys.modules:
+        from services.application import production_application  # noqa: PLC0415
+
+        production_application.cache_clear()
+
     monkeypatch.setattr(agile_sqlmodel, "get_engine", get_test_engine)
     monkeypatch.setattr(model_db, "get_engine", get_test_engine)
-
-    # Also patch in all modules that import get_engine
-    # These need explicit patching because they import at module load time
-    modules_to_patch = [
-        "api",
-        "repositories.project",
-        "repositories.story",
-        "tools.db_tools",
-        "services.read_projections",
-    ]
-
-    for module_path in modules_to_patch:
-        try:
-            module = importlib.import_module(module_path)
-            if hasattr(module, "get_engine"):
-                monkeypatch.setattr(module, "get_engine", get_test_engine)
-        except ImportError:
-            pass  # Module not imported in this test, skip
 
 
 @pytest.fixture
@@ -222,14 +210,14 @@ def _published_capacity_for_offline_tests(
 ) -> None:
     """Keep unit inference seams offline; transport tests override with real resolution.
 
-    Resolver unit tests call the real module directly. Public-network integration
-    tests retain real lookup. This patches only the retry client's imported seam.
+    The retry client looks up the resolver at call time. Transport tests hold
+    the real function directly. Integration tests retain real lookup.
     """
     if request.node.get_closest_marker("integration") is not None:
         return
     from datetime import UTC, datetime  # noqa: PLC0415
 
-    from adapters.adk import provider_retry  # noqa: PLC0415
+    from adapters.adk import generation_allowance  # noqa: PLC0415
     from services.contracts.generation_policy import (  # noqa: PLC0415
         GenerationAllowance,
     )
@@ -251,4 +239,4 @@ def _published_capacity_for_offline_tests(
             retrieved_at=datetime(2026, 10, 21, tzinfo=UTC),
         )
 
-    monkeypatch.setattr(provider_retry, "resolve_generation_allowance", published)
+    monkeypatch.setattr(generation_allowance, "resolve_generation_allowance", published)

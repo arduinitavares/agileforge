@@ -8,17 +8,26 @@ These functions are designed to be invoked by Claude as tool calls.
 """
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, TypedDict, TypeGuard
+from typing import TYPE_CHECKING, Literal, TypedDict, TypeGuard
 
 from pydantic import BaseModel
 from sqlmodel import Session, col, select
 
 from models.core import Epic, Feature, Project, ProjectPersona, Theme
-from models.db import get_engine
 from services.vision_projection import (
     VisionLineageError,
     load_current_accepted_vision,
 )
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Engine
+
+
+def get_engine() -> "Engine":
+    """Keep the benchmarks' local override while resolving the current DB on demand."""
+    from models.db import get_engine as current_engine  # noqa: PLC0415
+
+    return current_engine()
 
 
 class SeedProjectPersonasInput(BaseModel):

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import importlib
 import json
 from dataclasses import replace
 from http import HTTPStatus
@@ -18,9 +17,10 @@ from litellm.exceptions import UnsupportedParamsError
 from sqlalchemy.engine import Engine  # noqa: TC002
 from sqlmodel import Session, select
 
-from adapters.adk import provider_retry
+from adapters.adk import generation_allowance, provider_retry
 from adapters.adk.agents.product_goal import root_agent
 from adapters.adk.errors import GenerationProviderError
+from adapters.adk.generation_allowance import resolve_generation_allowance
 from adapters.adk.provider_models import create_openrouter_model
 from adapters.adk.provider_transport import OpenRouterOneSendCompletion
 from adapters.adk.runner import AdkRunGuards
@@ -171,12 +171,9 @@ async def test_unsupported_thinking_with_effort_still_fails_before_http_send(
     transport = _metadata_transport(_descriptor(model), [])
 
     async def resolve(selected: str) -> GenerationAllowance:
-        resolver = importlib.import_module("adapters.adk.generation_allowance")
-        return await resolver.resolve_generation_allowance(
-            selected, transport=transport
-        )
+        return await resolve_generation_allowance(selected, transport=transport)
 
-    monkeypatch.setattr(provider_retry, "resolve_generation_allowance", resolve)
+    monkeypatch.setattr(generation_allowance, "resolve_generation_allowance", resolve)
     sends: list[httpx.Request] = []
     clock = Clock()
     audit = Audit(clock)
@@ -230,12 +227,9 @@ async def test_real_wire_discards_reasoning_caps_in_both_locations(  # noqa: PLR
     transport = _metadata_transport(_descriptor(model), metadata_gets)
 
     async def resolve(selected: str) -> GenerationAllowance:
-        resolver = importlib.import_module("adapters.adk.generation_allowance")
-        return await resolver.resolve_generation_allowance(
-            selected, transport=transport
-        )
+        return await resolve_generation_allowance(selected, transport=transport)
 
-    monkeypatch.setattr(provider_retry, "resolve_generation_allowance", resolve)
+    monkeypatch.setattr(generation_allowance, "resolve_generation_allowance", resolve)
     sends: list[httpx.Request] = []
     clock = Clock()
     audit = Audit(clock)
@@ -371,13 +365,10 @@ async def test_documented_capacity_replaces_legacy_caps_on_actual_wire(
     transport = _metadata_transport(descriptor, metadata_gets)
 
     async def resolve(selected: str) -> GenerationAllowance:
-        resolver = importlib.import_module("adapters.adk.generation_allowance")
-        return await resolver.resolve_generation_allowance(
-            selected, transport=transport
-        )
+        return await resolve_generation_allowance(selected, transport=transport)
 
     monkeypatch.setattr(
-        provider_retry, "resolve_generation_allowance", resolve, raising=False
+        generation_allowance, "resolve_generation_allowance", resolve, raising=False
     )
     clock = Clock()
     audit = Audit(clock)
@@ -448,13 +439,12 @@ async def test_unknown_or_invalid_capacities_do_not_become_guessed_limits(
     bad: object,
 ) -> None:
     """Unknown metadata cannot authorize an arbitrary cap or a default-only claim."""
-    resolver = importlib.import_module("adapters.adk.generation_allowance")
     payload = _descriptor("openrouter/openai/gpt-6-sol")
     data = payload["data"]
     data["endpoints"] = [data["endpoints"][0]]
     data["endpoints"][0]["max_completion_tokens"] = bad
     with pytest.raises(GenerationProviderError) as captured:
-        await resolver.resolve_generation_allowance(
+        await resolve_generation_allowance(
             "openrouter/openai/gpt-6-sol", transport=_metadata_transport(payload, [])
         )
     assert captured.value.code == "PROVIDER_CAPACITY_UNAVAILABLE"
@@ -464,9 +454,8 @@ async def test_unknown_or_invalid_capacities_do_not_become_guessed_limits(
 @pytest.mark.asyncio
 async def test_mixed_capacities_record_unknown_routes() -> None:
     """Unknown route eligibility is retained rather than hidden by a minimum."""
-    resolver = importlib.import_module("adapters.adk.generation_allowance")
     payload = _descriptor("openrouter/openai/gpt-6-sol", None)
-    resolved = await resolver.resolve_generation_allowance(
+    resolved = await resolve_generation_allowance(
         "openrouter/openai/gpt-6-sol", transport=_metadata_transport(payload, [])
     )
     assert resolved.completion_tokens == PUBLISHED_SMALL_CAPACITY
@@ -487,15 +476,14 @@ async def test_owned_rejection_is_actionable_without_echoing_provider_text(
     provider_code: str, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify actual owned request behavior and retained safe evidence."""
-    resolver = importlib.import_module("adapters.adk.generation_allowance")
     model = "openrouter/openai/gpt-6-sol"
 
     async def resolve(selected: str) -> GenerationAllowance:
-        return await resolver.resolve_generation_allowance(
+        return await resolve_generation_allowance(
             selected, transport=_metadata_transport(_descriptor(model), [])
         )
 
-    monkeypatch.setattr(provider_retry, "resolve_generation_allowance", resolve)
+    monkeypatch.setattr(generation_allowance, "resolve_generation_allowance", resolve)
     sends: list[httpx.Request] = []
     closed: list[bool] = []
     payload = {
@@ -540,18 +528,17 @@ async def test_transient_retry_reuses_resolved_request_but_new_input_resolves_ag
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify actual owned request behavior and retained safe evidence."""
-    resolver = importlib.import_module("adapters.adk.generation_allowance")
     model = "openrouter/openai/gpt-6-sol"
     gets: list[httpx.Request] = []
 
     async def resolve(selected: str) -> GenerationAllowance:
         ceiling = 128_000 if not gets else 64_000
         payload = _descriptor(model, ceiling)
-        return await resolver.resolve_generation_allowance(
+        return await resolve_generation_allowance(
             selected, transport=_metadata_transport(payload, gets)
         )
 
-    monkeypatch.setattr(provider_retry, "resolve_generation_allowance", resolve)
+    monkeypatch.setattr(generation_allowance, "resolve_generation_allowance", resolve)
     sends: list[httpx.Request] = []
     responses = [
         (503, {"error": {"code": 503, "message": "unavailable"}}, {}),
@@ -600,14 +587,13 @@ def test_real_goal_wire_preserves_human_review_and_safe_failure_replay(
     """Real transport retains complete output or a durable safe failure."""
     model_id = "openrouter/openai/gpt-6-sol"
     gets: list[httpx.Request] = []
-    resolver = importlib.import_module("adapters.adk.generation_allowance")
 
     async def resolve(selected: str) -> GenerationAllowance:
-        return await resolver.resolve_generation_allowance(
+        return await resolve_generation_allowance(
             selected, transport=_metadata_transport(_descriptor(model_id), gets)
         )
 
-    monkeypatch.setattr(provider_retry, "resolve_generation_allowance", resolve)
+    monkeypatch.setattr(generation_allowance, "resolve_generation_allowance", resolve)
     response = cast("dict", copy.deepcopy(SUCCESS))
     response["choices"][0]["message"]["content"] = json.dumps(_complete_goal())
     response["usage"] = {
@@ -691,10 +677,9 @@ def test_real_goal_wire_preserves_human_review_and_safe_failure_replay(
 @pytest.mark.asyncio
 async def test_foreign_model_metadata_cannot_authorize_selected_request() -> None:
     """A successful lookup must identify the exact selected public model."""
-    resolver = importlib.import_module("adapters.adk.generation_allowance")
     payload = _descriptor("openrouter/another/model")
     with pytest.raises(GenerationProviderError) as captured:
-        await resolver.resolve_generation_allowance(
+        await resolve_generation_allowance(
             "openrouter/openai/gpt-6-sol", transport=_metadata_transport(payload, [])
         )
     assert captured.value.code == "PROVIDER_CAPACITY_UNAVAILABLE"

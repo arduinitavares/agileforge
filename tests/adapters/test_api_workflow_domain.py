@@ -307,6 +307,19 @@ def test_goal_status_endpoint_exposes_starter_and_generated_question_provenance(
     assert durable_rows(engine) == before
 
 
+@pytest.mark.parametrize("name", ["First database", "Second database"])
+def test_preimported_api_reads_only_the_current_database(
+    engine: "Engine", name: str
+) -> None:
+    """Reusing the application across tests would keep the previous engine."""
+    with Session(engine) as session:
+        session.add(Project(name=name))
+        session.commit()
+
+    data = _object(api_module.get_projects()["data"])
+    assert [_object(item)["name"] for item in _items(data["items"])] == [name]
+
+
 def test_create_project_request_accepts_only_semantic_fields() -> None:
     """Keep project creation free of origin and caller-derived state."""
     request = CreateProjectRequest(

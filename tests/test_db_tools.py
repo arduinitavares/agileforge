@@ -21,6 +21,7 @@ from models.core import Epic, Feature, Theme
 from models.product_definition import VisionInterviewTurn
 from tests.conftest import build_schema_image, fresh_test_engine
 from tests.vision_lineage_fixtures import seed_accepted_vision
+from tools import db_tools
 from tools.db_tools import (
     CreateOrGetProjectInput,
     QueryProjectStructureFailure,
@@ -132,6 +133,26 @@ def test_persist_roadmap_retains_only_theme_epic_feature_hierarchy(
         assert len(session.exec(select(Theme)).all()) == 1
         assert len(session.exec(select(Epic)).all()) == 1
         assert len(session.exec(select(Feature)).all()) == EXPECTED_FEATURE_COUNT
+
+
+def test_benchmark_override_isolates_reads_and_writes(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The benchmark scripts install a tool-local getter before calling DB tools."""
+    with fresh_test_engine("sqlite:///:memory:") as benchmark:
+        for target, name in ((engine, "Configured"), (benchmark, "Synthetic")):
+            with Session(target) as session:
+                session.add(Project(project_id=1, name=name))
+                session.commit()
+        monkeypatch.setitem(vars(db_tools), "get_engine", lambda: benchmark)
+        assert persist_roadmap(1, _roadmap())["success"]
+        with Session(engine) as session:
+            assert session.exec(select(Theme)).all() == []
+        result = query_project_structure(1)
+        assert result["success"]
+        summary = cast("QueryProjectStructureSuccess", result)["structure"]
+        assert summary["project"]["name"] == "Synthetic"
+        assert len(summary["themes"]) == 1
 
 
 def test_query_project_structure_returns_only_current_hierarchy(engine: Engine) -> None:
