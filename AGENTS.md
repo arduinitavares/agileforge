@@ -31,6 +31,13 @@ native invocations refuse to start with exit code 2. The pytest suite itself
 runs on any host through the autouse guard bypass in `tests/conftest.py`, but
 tests that execute the real launcher, API, or product processes are Linux-only.
 
+## Coordinating validation
+
+When several agents work on the same candidate, name one owner for the full
+`./agileforge-dev check`. Share the revision, environment, command, status and
+log location. Other agents run focused checks for their changes and report the
+remaining coverage to the owner. Follow [the validation workflow](README.md#full-validation).
+
 ## Typing Style
 
 Keep repo-level style guidance short, specific, and broadly applicable.
