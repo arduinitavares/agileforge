@@ -11,7 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from sqlmodel import Session, col, select
 
 from adapters.adk.errors import GenerationExecutionError
-from adapters.adk.provider_retry import ProviderAttemptStopped
 from models.core import UserStory
 from models.db import get_engine
 from models.workflow import (
@@ -47,7 +46,6 @@ from services.specs.accepted_specification import (
     load_accepted_specification,
     require_current_accepted_specification,
 )
-from utils.adk_runner import provider_action_context
 from utils.failure_artifacts import AgentInvocationError
 from utils.spec_schemas import StructuralValidationFailure, ValidationEvidence
 from workflow.fingerprints import canonical_hash, canonical_json
@@ -934,6 +932,9 @@ def validate_story_with_specification(
             error="STORY_SPECIFICATION_REVIEW_INVALID",
         )
     else:
+        from adapters.adk.provider_retry import ProviderAttemptStopped  # noqa: PLC0415
+        from utils.adk_runner import provider_action_context  # noqa: PLC0415
+
         try:
             with provider_action_context(project_id=story.project_id, engine=engine):
                 raw_text = review_adapter(review_input)

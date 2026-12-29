@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 from services.contracts.provider_retry import ProviderAuditError
 from utils.cli_output import emit
 from utils.secret_redaction import redact_text
-from workflow.attempt_ownership import observe_attempt_admission
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -39,6 +38,8 @@ def watch_provider_progress(
     reader: ProviderActivityReader, *, project_id: int, idempotency_key: str
 ) -> Iterator[None]:
     """Poll on a separate connection after the command actually acquires ownership."""
+    from workflow.attempt_ownership import observe_attempt_admission  # noqa: PLC0415
+
     admitted, finished = Event(), Event()
 
     def poll() -> None:

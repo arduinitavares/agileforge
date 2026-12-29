@@ -95,7 +95,6 @@ from services.project_lifecycle import (
     RepositoryBindingReplayCommand,
     RepositoryRefreshCommand,
 )
-from services.roadmap_runtime import build_roadmap_input_context
 from services.specification_source_registration import (
     PreparedSpecificationSourceRegistration,
     SpecificationSourceCapturePreview,
@@ -137,7 +136,6 @@ from services.sprint_selection import (
 )
 from services.story_evidence_scope import structural_evidence_scope_payload
 from services.story_rank import parse_story_rank, story_rank_is_valid
-from services.story_runtime import build_story_input_context
 from services.story_sprint_selection import (
     StorySprintSelectionIntegrityError,
     StorySprintSelectionMutationError,
@@ -5877,6 +5875,8 @@ def _roadmap_input(
             else prior_output.model_dump_json(exclude_none=True)
         ),
     }
+    from services.roadmap_runtime import build_roadmap_input_context  # noqa: PLC0415
+
     context = build_roadmap_input_context(state, user_input=user_input)
     payload = RoadmapBuilderInput.model_validate(context)
     return _JSON_OBJECT.validate_python(
@@ -5994,6 +5994,8 @@ def _story_input(
                 )
             )
         )
+    from services.story_runtime import build_story_input_context  # noqa: PLC0415
+
     context = build_story_input_context(state)
     payload = UserStoryWriterInput.model_validate(context)
     return _JSON_OBJECT.validate_python(
