@@ -9,14 +9,15 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
 from repositories.workflow import WorkflowFactRepository
+from tests.conftest import fresh_test_engine
 from tests.workflow.execution_fixtures import (
-    seed_started_execution,
     seed_started_execution_with_transitive_dependency,
 )
 from tests.workflow.execution_retry_support import (
-    _complete_execution_sprint,
     _triage_execution_sprint,
+    copy_completed_sprint,
 )
+from tests.workflow.execution_templates import copy_started_execution
 from tests.workflow.retry_execution_fixtures import (
     CompletedRetrySource,
     record_pending_successor_plan,
@@ -221,22 +222,19 @@ def _reviewed_retry(
 
 def _completed_triaged_snapshot() -> tuple[WorkflowFactSnapshot, int, int, int, int]:
     """Load a real original terminal execution as the immutable retry source."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    domain, project_id, sprint_id, story_id, task_id, _review = (
-        _complete_execution_sprint(engine)
-    )
-    _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
-    with Session(engine) as session:
-        snapshot = WorkflowFactRepository(session).load(project_id)
+    with fresh_test_engine("sqlite:///:memory:") as engine:
+        domain, project_id, sprint_id, story_id, task_id, _review = (
+            copy_completed_sprint(engine)
+        )
+        _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
+        with Session(engine) as session:
+            snapshot = WorkflowFactRepository(session).load(project_id)
     return snapshot, project_id, sprint_id, story_id, task_id
 
 
-def test_retry_scope_has_an_attempt_bound_effective_contract() -> None:
+def test_retry_scope_has_an_attempt_bound_effective_contract(engine: Engine) -> None:
     """Retry progress overlays only selected history and cannot share source hashes."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    project_id, sprint_id, story_id, task_id = seed_started_execution(engine)
+    project_id, sprint_id, story_id, task_id = copy_started_execution(engine)
     with Session(engine) as session:
         snapshot = WorkflowFactRepository(session).load(project_id)
     contract = execution_contract(snapshot, sprint_id)
@@ -261,11 +259,9 @@ def test_retry_scope_has_an_attempt_bound_effective_contract() -> None:
     assert scope.tasks[0].status == "Done"
 
 
-def test_retry_scope_rejects_duplicate_progress_subjects() -> None:
+def test_retry_scope_rejects_duplicate_progress_subjects(engine: Engine) -> None:
     """Duplicate durable progress cannot collapse into a dictionary silently."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    project_id, sprint_id, story_id, task_id = seed_started_execution(engine)
+    project_id, sprint_id, story_id, task_id = copy_started_execution(engine)
     with Session(engine) as session:
         snapshot = WorkflowFactRepository(session).load(project_id)
     retry = _retry_fact(
@@ -368,11 +364,11 @@ def test_execution_identity_constructor_rejects_nonpositive_or_boolean_ids(
         ExecutionIdentity(cast("ExecutionKind", kind), entity_id, retry_attempt_id)
 
 
-def test_current_scope_selects_the_one_active_original_execution() -> None:
+def test_current_scope_selects_the_one_active_original_execution(
+    engine: Engine,
+) -> None:
     """A valid active original resolves as the current attempt."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    project_id, sprint_id, _story_id, _task_id = seed_started_execution(engine)
+    project_id, sprint_id, _story_id, _task_id = copy_started_execution(engine)
     with Session(engine) as session:
         snapshot = WorkflowFactRepository(session).load(project_id)
 
@@ -384,11 +380,11 @@ def test_current_scope_selects_the_one_active_original_execution() -> None:
     assert scope.status == "active"
 
 
-def test_current_scope_returns_none_for_an_unstarted_original_plan() -> None:
+def test_current_scope_returns_none_for_an_unstarted_original_plan(
+    engine: Engine,
+) -> None:
     """Planning keeps ownership of an accepted original until it is started."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    project_id, sprint_id, _story_id, _task_id = seed_started_execution(engine)
+    project_id, sprint_id, _story_id, _task_id = copy_started_execution(engine)
     with Session(engine) as session:
         snapshot = WorkflowFactRepository(session).load(project_id)
     original = next(item for item in snapshot.sprints if item.sprint_id == sprint_id)
@@ -404,11 +400,11 @@ def test_current_scope_returns_none_for_an_unstarted_original_plan() -> None:
     assert current_execution_scope(unstarted) is None
 
 
-def test_current_scope_rejects_an_original_and_retry_live_at_once() -> None:
+def test_current_scope_rejects_an_original_and_retry_live_at_once(
+    engine: Engine,
+) -> None:
     """A live retry cannot overlap the original execution it supersedes."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    project_id, sprint_id, story_id, task_id = seed_started_execution(engine)
+    project_id, sprint_id, story_id, task_id = copy_started_execution(engine)
     with Session(engine) as session:
         snapshot = WorkflowFactRepository(session).load(project_id)
     retry = _retry_fact(
@@ -428,14 +424,7 @@ def test_current_scope_rejects_an_original_and_retry_live_at_once() -> None:
 
 def test_current_scope_selects_the_valid_planned_retry_after_triaged_source() -> None:
     """A planned retry is current only after its source attempt is terminal."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    domain, project_id, sprint_id, story_id, task_id, _review = (
-        _complete_execution_sprint(engine)
-    )
-    _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
-    with Session(engine) as session:
-        snapshot = WorkflowFactRepository(session).load(project_id)
+    snapshot, project_id, sprint_id, story_id, task_id = _completed_triaged_snapshot()
     retry = _retry_fact(
         retry_attempt_id=17,
         project_id=project_id,
@@ -496,14 +485,12 @@ def test_current_scope_allows_one_valid_review_on_an_active_retry() -> None:
     assert scope.sprint_reviews == reviewed.sprint_reviews
 
 
-def test_current_scope_allows_a_validly_closed_original_or_retry_before_triage() -> (
-    None
-):
+def test_current_scope_allows_a_validly_closed_original_or_retry_before_triage(
+    engine: Engine,
+) -> None:
     """Close and triage are separate current states for original and retry work."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
     _domain, project_id, _sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+        copy_completed_sprint(engine)
     )
     with Session(engine) as session:
         untriaged_original = WorkflowFactRepository(session).load(project_id)
@@ -702,14 +689,7 @@ def test_current_scope_rejects_changed_present_review_or_triage() -> None:
 
 def test_current_scope_rejects_unlinked_retry_ordinal() -> None:
     """A completed source cannot make a gap in retry lineage executable."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    domain, project_id, sprint_id, story_id, task_id, _review = (
-        _complete_execution_sprint(engine)
-    )
-    _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
-    with Session(engine) as session:
-        snapshot = WorkflowFactRepository(session).load(project_id)
+    snapshot, project_id, sprint_id, story_id, task_id = _completed_triaged_snapshot()
     retry = _retry_fact(
         retry_attempt_id=17,
         project_id=project_id,
@@ -727,12 +707,12 @@ def test_current_scope_rejects_unlinked_retry_ordinal() -> None:
         )
 
 
-def test_retry_scope_hashes_are_attempt_bound_without_mutating_history() -> None:
+def test_retry_scope_hashes_are_attempt_bound_without_mutating_history(
+    engine: Engine,
+) -> None:
     """Retry hashes differ while original terminal evidence stays exact."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
     domain, project_id, sprint_id, story_id, task_id, original_review = (
-        _complete_execution_sprint(engine)
+        copy_completed_sprint(engine)
     )
     _triage_execution_sprint(domain, project_id=project_id, sprint_id=sprint_id)
     with Session(engine) as session:
@@ -884,11 +864,11 @@ def test_current_scope_rejects_malformed_unaccepted_successor_streams() -> None:
         current_execution_scope(multiple_pending)
 
 
-def test_shared_sprint_lineage_selector_keeps_the_current_started_stream() -> None:
+def test_shared_sprint_lineage_selector_keeps_the_current_started_stream(
+    engine: Engine,
+) -> None:
     """The extracted selector preserves planning's accepted started-stream choice."""
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    project_id, sprint_id, _story_id, _task_id = seed_started_execution(engine)
+    project_id, sprint_id, _story_id, _task_id = copy_started_execution(engine)
     with Session(engine) as session:
         snapshot = WorkflowFactRepository(session).load(project_id)
     spec = next(item for item in snapshot.spec_versions if item.status == "approved")

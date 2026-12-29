@@ -11,7 +11,7 @@ from sqlmodel import Session
 from services.packet_renderer import PacketRenderError, render_packet
 from services.packets.canonical import build_story_packet, build_task_packet
 from services.read_projections import DurableReadProjectionService
-from tests.workflow.execution_fixtures import seed_started_execution
+from tests.workflow.execution_templates import copy_started_execution
 from workflow.fingerprints import canonical_hash, canonical_json
 
 if TYPE_CHECKING:
@@ -31,7 +31,7 @@ def _items(value: JsonValue) -> list[JsonValue]:
 
 
 def _packets(engine: Engine) -> tuple[JsonObject, JsonObject]:
-    project_id, sprint_id, story_id, task_id = seed_started_execution(engine)
+    project_id, sprint_id, story_id, task_id = copy_started_execution(engine)
     with Session(engine) as session:
         return (
             build_story_packet(
@@ -213,7 +213,7 @@ def test_flavored_read_returns_separate_view_and_empty_flavor_is_rejected(
     engine: Engine,
 ) -> None:
     """Rendering never mutates the seven-key packet and every supplied flavor closes."""
-    project_id, sprint_id, story_id, _task_id = seed_started_execution(engine)
+    project_id, sprint_id, story_id, _task_id = copy_started_execution(engine)
     reads = DurableReadProjectionService(engine=engine)
 
     canonical = reads.story_packet(
