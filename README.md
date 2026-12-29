@@ -298,7 +298,12 @@ argument also constructs it normally. All requests in that test resolve to the
 same fixture. A per-test lock also serializes concurrent first requests from
 background or TestClient threads. Pure tests no longer build an unused schema.
 Each requested engine still creates a new in-memory SQLite database and the
-complete current schema.
+complete current schema. The first request in a pytest session builds the
+empty schema from the collected models. Later tests copy those immutable
+bytes into fresh connections, with foreign keys still enforced. If SQLite
+lacks either image API, the fixture builds the schema for each test. Direct
+calls to `fresh_test_engine` without an image and file-backed fixtures also run
+real DDL.
 Task completion and packet tests that need a standard started Sprint build it
 once per worker and checklist through real planning and acceptance. Only
 immutable SQLite bytes and IDs survive setup. Each case restores an independent
