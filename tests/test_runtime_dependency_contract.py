@@ -30,8 +30,8 @@ def _assert_exact_requirement(
     )
 
 
-def test_runtime_dependencies_are_exactly_pinned() -> None:
-    """Require exact runtime versions in project metadata and the environment."""
+def test_runtime_and_network_guard_are_exactly_pinned() -> None:
+    """Require exact pins in the runtime and development environments."""
     project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     dependencies = project["project"]["dependencies"]
     _assert_exact_requirement(
@@ -40,12 +40,31 @@ def test_runtime_dependencies_are_exactly_pinned() -> None:
         version="2.2.0",
     )
     _assert_exact_requirement(
-        dependencies,
+        project["dependency-groups"]["dev"],
         distribution="pytest-socket",
         version="0.8.0",
     )
     assert importlib.metadata.version("google-adk") == "2.2.0"
     assert importlib.metadata.version("pytest-socket") == "0.8.0"
+
+
+def test_packaged_app_excludes_development_tools() -> None:
+    """Keep test, lint, and notebook dependencies out of installed distributions."""
+    project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    tools = {
+        "ipykernel",
+        "playwright",
+        "pylint",
+        "pytest",
+        "pytest-asyncio",
+        "pytest-socket",
+        "ruff",
+        "yfinance",
+    }
+    runtime = {Requirement(dep).name for dep in project["project"]["dependencies"]}
+    development = {Requirement(dep).name for dep in project["dependency-groups"]["dev"]}
+    assert tools.isdisjoint(runtime)
+    assert tools <= development
 
 
 def test_quality_controller_stays_out_of_repository_environment() -> None:
@@ -71,9 +90,7 @@ def test_quality_controller_stays_out_of_repository_environment() -> None:
     assert requirements_by_name["pytest"] == Requirement("pytest>=8,<9")
     assert requirements_by_name["ruff"] == Requirement("ruff>=0.15.8,<1")
     assert requirements_by_name["bandit"] == Requirement("bandit>=1.9.4,<2")
-    assert requirements_by_name["coverage"] == Requirement(
-        "coverage[toml]>=7.15,<8"
-    )
+    assert requirements_by_name["coverage"] == Requirement("coverage[toml]>=7.15,<8")
     assert requirements_by_name["ty"] == Requirement("ty>=0.0.35,<0.1")
     assert "dependency-groups" not in project["tool"]["uv"]
     assert project["tool"]["ruff"]["target-version"] == "py313"
