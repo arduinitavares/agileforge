@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import codecs
+import io
+import os
+import selectors
 import subprocess  # nosec B404
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
-    from typing import IO
 
 MAX_SUMMARY_CHARACTERS = 4_000
 type CheckStageName = Literal[
@@ -94,12 +96,26 @@ class CheckRunner(Protocol):
         ...
 
 
-def _read_tail(stream: IO[str]) -> str:
-    """Drain even a single unbroken line while keeping only the summary."""
-    tail = ""
-    while chunk := stream.read(64 * 1024):
-        tail = (tail + chunk)[-MAX_SUMMARY_CHARACTERS:]
-    return tail
+def _read_tails(child: subprocess.Popen[str]) -> tuple[str, str]:
+    """Drain both pipes in the caller so an interrupt never has to join readers."""
+    tails = ["", ""]
+    with selectors.DefaultSelector() as selector:
+        for index, stream in enumerate((child.stdout, child.stderr)):
+            if not isinstance(stream, io.TextIOBase):
+                message = "Missing repository check text pipe."
+                raise TypeError(message)
+            decoder = codecs.getincrementaldecoder(stream.encoding)
+            text = io.IncrementalNewlineDecoder(decoder(errors="replace"), True)
+            selector.register(stream, selectors.EVENT_READ, (index, text))
+        while selector.get_map():
+            for key, _ in selector.select():
+                index, text = key.data
+                chunk = os.read(key.fd, 64 * 1024)
+                decoded = text.decode(chunk, final=not chunk)
+                tails[index] = (tails[index] + decoded)[-MAX_SUMMARY_CHARACTERS:]
+                if not chunk:
+                    selector.unregister(key.fd)
+    return tails[0], tails[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,34 +138,24 @@ class SubprocessCheckRunner:
             )
             return CheckCommandResult(command=arguments, exit_code=completed.returncode)
 
-        # Read both pipes concurrently so a full stderr pipe cannot block stdout.
-        with (
-            subprocess.Popen(  # noqa: S603  # nosec B603
-                arguments,
-                cwd=cwd,
-                env=environment,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                encoding="utf-8",
-                errors="replace",
-            ) as child,
-            ThreadPoolExecutor(max_workers=2) as readers,
-        ):
-            if child.stdout is None or child.stderr is None:
-                message = "Missing repository check output pipes."
-                raise RuntimeError(message)
-            stdout = readers.submit(_read_tail, child.stdout)
-            stderr = readers.submit(_read_tail, child.stderr)
+        with subprocess.Popen(  # noqa: S603  # nosec B603
+            arguments,
+            cwd=cwd,
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        ) as child:
             try:
+                stdout, stderr = _read_tails(child)
                 exit_code = child.wait()
             except BaseException:
                 child.kill()
+                child.wait()
                 raise
             return CheckCommandResult(
-                command=arguments,
-                exit_code=exit_code,
-                stdout=stdout.result(),
-                stderr=stderr.result(),
+                command=arguments, exit_code=exit_code, stdout=stdout, stderr=stderr
             )
 
 

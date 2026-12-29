@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess  # nosec B404
 import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -148,3 +150,72 @@ def test_uncaptured_checks_keep_inherited_output(
     assert result.exit_code == 0
     assert result.stdout == result.stderr == ""
     assert capfd.readouterr().out == "visible\n"
+
+
+def test_interrupted_check_does_not_wait_for_inherited_pipes(tmp_path: Path) -> None:
+    """A worker can outlive the interrupted check and keep both pipes open."""
+    worker = """
+import os, signal, sys, time
+from pathlib import Path
+
+released = Path("released")
+os.kill(int(sys.argv[1]), signal.SIGINT)
+deadline = time.monotonic() + 5
+while not released.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+if not released.exists():
+    Path("blocked").touch()
+"""
+    check = """
+import subprocess, sys
+subprocess.run([sys.executable, "-c", *sys.argv[1:]], check=True)
+"""
+    driver = """
+import os, sys
+from pathlib import Path
+from cli.dev_checks import SubprocessCheckRunner
+
+directory = Path(sys.argv[1])
+try:
+    SubprocessCheckRunner().run(
+        (sys.executable, "-c", sys.argv[2], sys.argv[3], str(os.getpid())),
+        cwd=directory, capture_output=True,
+    )
+except KeyboardInterrupt:
+    (directory / "released").touch()
+"""
+    subprocess.run(  # noqa: S603  # nosec B603
+        (sys.executable, "-c", driver, str(tmp_path), check, worker),
+        check=True,
+        timeout=15,
+    )
+    assert (tmp_path / "released").exists()
+    assert not (tmp_path / "blocked").exists()
+
+
+def test_captured_output_respects_the_process_text_encoding(tmp_path: Path) -> None:
+    """A C-locale check should decode diagnostics like other text subprocesses."""
+    code = """
+import sys
+from pathlib import Path
+from cli.dev_checks import SubprocessCheckRunner
+
+emit = "import sys; sys.stdout.buffer.write(bytes([195, 169]))"
+result = SubprocessCheckRunner().run(
+    (sys.executable, "-c", emit), cwd=Path(sys.argv[1]), capture_output=True
+)
+print(ascii(result.stdout))
+"""
+    completed = subprocess.run(  # noqa: S603  # nosec B603
+        (sys.executable, "-c", code, str(tmp_path)),
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        },
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
+    assert completed.stdout.strip() == ascii("\ufffd\ufffd").encode("ascii")
