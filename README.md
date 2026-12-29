@@ -268,6 +268,28 @@ An exact matching result can cover the shared run. Changed code, a different
 required platform or missing evidence needs fresh validation. Keep independent
 reviews, CI and any separate acceptance or benchmark trials in place.
 
+#### Waiting for agents and checks
+
+Give each running check one observer. Keep its run ID, commit and log location
+with the coordinator so a second agent can find the result without starting a
+second watch. For example, a reviewer can check a changed fixture's callers
+while the validation owner runs the gate.
+
+- When the host delivers agent completions, use that notification to retrieve
+  the result. A timeout on the wait says nothing about the worker's exit status.
+- When monitoring a PR, use the host's check and review notifications. On a
+  change, verify the current head and inspect new failures or review comments.
+  A green result on an earlier commit cannot qualify a later push.
+- For a local process with no notifications, keep its existing session. If
+  the next step depends on it, use a blocking wait that returns on completion.
+  Use shorter waits when the process may need input or a deadline is close.
+  Keep the command's own timeout and failure handling intact.
+
+For a quiet ten-minute job, checking every 30 seconds takes 20 status calls.
+One completion notification and a single result read can replace those calls.
+The job still takes ten minutes. Record the elapsed time and the number of
+status calls separately when evaluating a workflow change.
+
 ### Isolation and the optimization boundary
 
 The autouse database guard is installed for every test. Its getters request the
