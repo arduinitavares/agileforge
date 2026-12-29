@@ -375,12 +375,19 @@ def _iter_live_text_files() -> tuple[Path, ...]:
     return tuple(sorted(paths))
 
 
-def _repo_relative_files() -> frozenset[str]:
+def _opaque_files(checkout: Path) -> frozenset[str]:
+    """Include untracked files, without following a redirected fixture root."""
+    roots = tuple(checkout / name for name in OPAQUE_ROOT_MEMBERS)
+    for root in roots:
+        assert root.resolve() == root
     return frozenset(
-        _relative(path)
-        for path in ROOT.rglob("*")
+        path.relative_to(checkout).as_posix()
+        for root in roots
+        for path in root.rglob("*")
         if path.is_file()
-        and not any(part in {".git", ".venv", "__pycache__"} for part in path.parts)
+        and not {".git", ".venv", "__pycache__"}.intersection(
+            path.relative_to(checkout).parts
+        )
     )
 
 
@@ -744,13 +751,14 @@ def _is_module_scope_node(
     node: ast.AST,
     parents: dict[ast.AST, ast.AST],
 ) -> bool:
-    return not any(
-        isinstance(
-            ancestor,
+    while node in parents:
+        node = parents[node]
+        if isinstance(
+            node,
             (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
-        )
-        for ancestor in _ancestor_chain(node, parents)
-    )
+        ):
+            return False
+    return True
 
 
 def _node_binds_name(node: ast.AST, name: str) -> bool:
@@ -1901,7 +1909,7 @@ def _quoted_annotation_identity_nodes(
 
 
 def _forward_ref_identity_nodes(
-    tree: ast.Module,
+    parents: dict[ast.AST, ast.AST],
     identity: str,
     module_aliases: frozenset[str],
     bindings: dict[str, str],
@@ -1915,7 +1923,7 @@ def _forward_ref_identity_nodes(
         )
 
     identity_nodes: list[ast.Constant] = []
-    for node in ast.walk(tree):
+    for node in parents:
         if not (
             isinstance(node, ast.Call)
             and _resolved_construct_name(
@@ -1943,12 +1951,12 @@ def _python_identity_findings(
     """Reject the retired Python identity without policing human prose."""
     identity = "In" + "variant"
     module_aliases, bindings = _typing_binding_table(tree, parents)
-    identity_nodes = {
-        node for node in ast.walk(tree) if _is_python_identity(node, identity)
-    }
+    # The parent map already indexes every non-root node. Neither the module
+    # itself nor repeated operator/context singletons can carry an identity.
+    identity_nodes = {node for node in parents if _is_python_identity(node, identity)}
     annotation_nodes = {
         child
-        for node in ast.walk(tree)
+        for node in parents
         for expression in _annotation_expressions(node, module_aliases, bindings)
         for child in _quoted_annotation_identity_nodes(
             expression,
@@ -1958,7 +1966,7 @@ def _python_identity_findings(
         )
     }
     annotation_nodes.update(
-        _forward_ref_identity_nodes(tree, identity, module_aliases, bindings)
+        _forward_ref_identity_nodes(parents, identity, module_aliases, bindings)
     )
     findings = {
         (int(vars(node)["lineno"]), identity)
@@ -2053,14 +2061,24 @@ def test_retired_artifacts_are_absent_and_direct_spec_fixture_is_exact() -> None
 
 def test_opaque_fixture_file_sets_and_hashes_are_exact() -> None:
     """Pin every opaque byte and reject any unreviewed file under an opaque root."""
-    repo_files = _repo_relative_files()
+    repo_files = _opaque_files(ROOT)
     assert _opaque_membership_findings(repo_files) == ()
     assert {
         relative_path: _sha256(ROOT / relative_path) for relative_path in OPAQUE_HASHES
     } == OPAQUE_HASHES
-
     first_root = next(iter(OPAQUE_ROOT_MEMBERS))
     assert _opaque_membership_findings(repo_files | {f"{first_root}unreviewed.txt"})
+
+
+def test_opaque_inventory_includes_nested_extras_only_in_scope(tmp_path: Path) -> None:
+    """Find a real untracked extra without walking unrelated directories."""
+    extra = tmp_path / next(iter(OPAQUE_ROOT_MEMBERS)) / "nested" / "extra.txt"
+    extra.parent.mkdir(parents=True)
+    extra.touch()
+    (tmp_path / "unrelated.txt").touch()
+    (extra.parent / "__pycache__").mkdir()
+    (extra.parent / "__pycache__" / "cached.pyc").touch()
+    assert _opaque_files(tmp_path) == {extra.relative_to(tmp_path).as_posix()}
 
 
 def test_fresh_metadata_exposes_no_retired_identity() -> None:
