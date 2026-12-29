@@ -36,19 +36,19 @@ from models.workflow import (
 )
 from repositories.workflow import WorkflowFactLoadError, WorkflowFactRepository
 from tests.workflow.execution_fixtures import (
-    seed_started_execution,
     seed_started_execution_with_transitive_dependency,
     seed_started_execution_with_unselected_story,
 )
 from tests.workflow.execution_retry_support import (
     _close_execution_sprint,
-    _complete_execution_sprint,
     _complete_task,
     _decision,
     _domain,
     _guards,
     _triage_execution_sprint,
+    copy_completed_sprint,
 )
+from tests.workflow.execution_templates import copy_started_execution
 from tests.workflow.test_planning_transitions import (
     _domain as _planning_domain,
 )
@@ -111,11 +111,11 @@ def _file_engine(path: Path) -> Engine:
 
 
 def _seed_active_task(engine: Engine) -> tuple[int, int, int, int]:
-    return seed_started_execution(engine)
+    return copy_started_execution(engine)
 
 
 def _seed_unlineaged_active_task(engine: Engine) -> tuple[int, int, int, int]:
-    project_id, sprint_id, story_id, task_id = seed_started_execution(engine)
+    project_id, sprint_id, story_id, task_id = copy_started_execution(engine)
     with Session(engine) as session:
         start = session.exec(
             select(SprintStart).where(SprintStart.sprint_id == sprint_id)
@@ -799,8 +799,8 @@ def test_post_close_stale_terminal_fingerprint_is_invalid(
     fingerprint: str,
 ) -> None:
     """Recompute persisted Sprint review and close hashes before triage."""
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    domain, project_id, sprint_id, _story_id, _task_id, _review = copy_completed_sprint(
+        engine
     )
     with Session(engine) as session:
         review = session.exec(select(SprintReview)).one()
@@ -829,8 +829,8 @@ def test_closed_sprint_ignores_unrelated_future_rejected_dependency(
     engine: Engine,
 ) -> None:
     """Keep Sprint A triage stable when future-only rejected rows are added."""
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    domain, project_id, sprint_id, _story_id, _task_id, _review = copy_completed_sprint(
+        engine
     )
     baseline = _decision(
         domain,
@@ -1168,8 +1168,8 @@ def test_closed_sprint_rejects_attached_task_content_tamper(
     engine: Engine,
 ) -> None:
     """Bind Sprint A review and closure to exact attached Task content."""
-    domain, project_id, _sprint_id, _story_id, task_id, _review = (
-        _complete_execution_sprint(engine)
+    domain, project_id, _sprint_id, _story_id, task_id, _review = copy_completed_sprint(
+        engine
     )
     with Session(engine) as session:
         task = session.get(Task, task_id)
@@ -1184,8 +1184,8 @@ def test_closed_sprint_rejects_attached_task_content_tamper(
 
 def test_cross_project_historical_triage_is_loader_invalid(engine: Engine) -> None:
     """Do not hide a completed Sprint triage row under another Project."""
-    domain, project_id, sprint_id, _story_id, _task_id, _review = (
-        _complete_execution_sprint(engine)
+    domain, project_id, sprint_id, _story_id, _task_id, _review = copy_completed_sprint(
+        engine
     )
     assert (
         domain.transition(

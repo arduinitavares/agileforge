@@ -40,6 +40,28 @@ def test_scenario_copies_keep_exact_history_and_reject_nonempty_targets(
         )
 
 
+def test_closed_sprint_copies_isolate_changes_and_keep_real_domains(
+    engine: Engine,
+) -> None:
+    """Only the immutable history is shared, even after a committed edit."""
+    first, *ids = retry.copy_completed_sprint(engine)
+    with Session(engine) as session:
+        task = session.exec(select(Task)).one()
+        original = task.description
+        task.description = "changed in this case"
+        session.commit()
+    with pytest.raises(ValueError, match="fresh"):
+        retry.copy_completed_sprint(engine)
+    with fresh_test_engine("sqlite:///:memory:") as other:
+        second, *other_ids = retry.copy_completed_sprint(other)
+        assert second is not first
+        assert other_ids == ids
+        with Session(other) as session:
+            assert session.exec(select(Task)).one().description == original
+    with Session(engine) as session:
+        assert session.exec(select(Task)).one().description == "changed in this case"
+
+
 def test_closed_sprint_files_are_private_and_never_overwritten(tmp_path: Path) -> None:
     """Use a real file per retry test, including across reconnects."""
     first_path = tmp_path / "first.sqlite"

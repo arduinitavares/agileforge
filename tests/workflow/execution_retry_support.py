@@ -15,7 +15,11 @@ from tests.workflow.execution_fixtures import (
     _accept_and_start_sprint,
     seed_started_execution,
 )
-from tests.workflow.execution_templates import committed_bytes, new_file_engine
+from tests.workflow.execution_templates import (
+    committed_bytes,
+    new_file_engine,
+    restore_memory,
+)
 from tests.workflow.test_planning_transitions import _domain as _planning_domain
 from tests.workflow.test_planning_transitions import _record_sprint_plan_draft
 from workflow.clock import FixedClock
@@ -216,6 +220,15 @@ def _closed_template() -> tuple[bytes, int, int, int, int, str]:
     with fresh_test_engine("sqlite:///:memory:") as source:
         _, project, sprint, story, task, review = _complete_execution_sprint(source)
         return committed_bytes(source), project, sprint, story, task, review
+
+
+def copy_completed_sprint(
+    engine: Engine,
+) -> tuple[WorkflowDomain, int, int, int, int, str]:
+    """Restore the committed close, leaving real triage and replay to the test."""
+    data, project, sprint, story, task, review = _closed_template()
+    restore_memory(engine, data)
+    return _domain(engine), project, sprint, story, task, review
 
 
 def completed_sprint_file(
