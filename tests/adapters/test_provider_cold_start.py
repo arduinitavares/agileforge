@@ -90,6 +90,9 @@ def test_cli_import_and_model_construction_do_not_fetch_sdk_metadata(
         tmp_path,
         """
         import cli.main
+        cli.main.build_parser().format_help()
+        assert "google.adk" not in sys.modules
+        assert "litellm" not in sys.modules
         from adapters.adk.provider_models import create_openrouter_model
         from adapters.adk.provider_retry import (
             ProviderAttemptStopped,
