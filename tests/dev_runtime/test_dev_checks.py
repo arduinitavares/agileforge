@@ -9,6 +9,8 @@ import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import pytest
+
 from cli.dev_checks import (
     MAX_SUMMARY_CHARACTERS,
     CheckCommandResult,
@@ -20,7 +22,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-    import pytest
+_real_capture = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="the Linux check runner selects on subprocess pipes",
+)
 
 
 _EXPECTED_COMMANDS = (
@@ -121,6 +126,39 @@ def test_repository_checks_report_distribution_artifact_paths(tmp_path: Path) ->
     assert result.stages[-1].artifact_paths == ("scripts/verify_distribution.py",)
 
 
+def _capture_in_locale(
+    directory: Path, code: str, *, utf8: bool
+) -> tuple[int, str, str]:
+    """Choose the runner's text encoding independently of the pytest process."""
+    driver = """
+import json, sys
+from pathlib import Path
+from cli.dev_checks import SubprocessCheckRunner
+
+result = SubprocessCheckRunner().run(
+    (sys.executable, "-c", json.loads(sys.argv[2])),
+    cwd=Path(sys.argv[1]),
+    capture_output=True,
+)
+print(json.dumps([result.exit_code, result.stdout, result.stderr]))
+"""
+    completed = subprocess.run(  # noqa: S603  # nosec B603
+        (sys.executable, "-c", driver, str(directory), json.dumps(code)),
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONUTF8": "1" if utf8 else "0",
+            "PYTHONCOERCECLOCALE": "0",
+        },
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
+    exit_code, stdout, stderr = json.loads(completed.stdout)
+    return exit_code, stdout, stderr
+
+
+@_real_capture
 def test_check_runner_keeps_only_both_decoded_tails(tmp_path: Path) -> None:
     """Large unbroken output on either pipe must not block the other one."""
     code = (
@@ -132,12 +170,10 @@ def test_check_runner_keeps_only_both_decoded_tails(tmp_path: Path) -> None:
         "sys.stderr.buffer.write(b'\\xffwarning')\n"
         f"sys.exit({_QUALITY_FAILURE})\n"
     )
-    result = SubprocessCheckRunner().run(
-        (sys.executable, "-c", code), cwd=tmp_path, capture_output=True
-    )
-    assert result.exit_code == _QUALITY_FAILURE
-    assert result.stdout == ("🐍" * 5000 + "\nend")[-MAX_SUMMARY_CHARACTERS:]
-    assert result.stderr == ("x" * 5000 + "\ufffdwarning")[-MAX_SUMMARY_CHARACTERS:]
+    exit_code, stdout, stderr = _capture_in_locale(tmp_path, code, utf8=True)
+    assert exit_code == _QUALITY_FAILURE
+    assert stdout == ("🐍" * 5000 + "\nend")[-MAX_SUMMARY_CHARACTERS:]
+    assert stderr == ("x" * 5000 + "\ufffdwarning")[-MAX_SUMMARY_CHARACTERS:]
 
 
 def test_uncaptured_checks_keep_inherited_output(
@@ -152,6 +188,7 @@ def test_uncaptured_checks_keep_inherited_output(
     assert capfd.readouterr().out == "visible\n"
 
 
+@_real_capture
 def test_interrupted_check_does_not_wait_for_inherited_pipes(tmp_path: Path) -> None:
     """A worker can outlive the interrupted check and keep both pipes open."""
     worker = """
@@ -193,29 +230,11 @@ except KeyboardInterrupt:
     assert not (tmp_path / "blocked").exists()
 
 
+@_real_capture
 def test_captured_output_respects_the_process_text_encoding(tmp_path: Path) -> None:
     """A C-locale check should decode diagnostics like other text subprocesses."""
-    code = """
-import sys
-from pathlib import Path
-from cli.dev_checks import SubprocessCheckRunner
-
-emit = "import sys; sys.stdout.buffer.write(bytes([195, 169]))"
-result = SubprocessCheckRunner().run(
-    (sys.executable, "-c", emit), cwd=Path(sys.argv[1]), capture_output=True
-)
-print(ascii(result.stdout))
-"""
-    completed = subprocess.run(  # noqa: S603  # nosec B603
-        (sys.executable, "-c", code, str(tmp_path)),
-        env={
-            **os.environ,
-            "LC_ALL": "C",
-            "PYTHONUTF8": "0",
-            "PYTHONCOERCECLOCALE": "0",
-        },
-        capture_output=True,
-        check=True,
-        timeout=15,
-    )
-    assert completed.stdout.strip() == ascii("\ufffd\ufffd").encode("ascii")
+    emit = "import sys; sys.stdout.buffer.write(bytes([195, 169]))"
+    exit_code, stdout, stderr = _capture_in_locale(tmp_path, emit, utf8=False)
+    assert exit_code == 0
+    assert stdout == "\ufffd\ufffd"
+    assert stderr == ""
