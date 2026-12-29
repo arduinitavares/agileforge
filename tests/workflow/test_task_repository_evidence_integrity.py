@@ -21,6 +21,7 @@ from models.sprint_retry import SprintRetryTaskEvidence, SprintRetryTaskState
 from models.workflow import TaskCompletionEvidence
 from repositories.workflow import WorkflowFactLoadError, WorkflowFactRepository
 from tests.workflow.execution_fixtures import seed_started_execution
+from tests.workflow.execution_templates import committed_bytes, new_file_engine
 from tests.workflow.test_execution_transitions import _file_engine
 from tests.workflow.test_sprint_retry_execution import _file_domain, _start_retry
 from tests.workflow.test_sprint_retry_schema import _frozen_completed_history
@@ -39,6 +40,7 @@ from workflow.fingerprints import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from sqlalchemy.engine import Engine
@@ -373,34 +375,78 @@ def _row(
     )
 
 
-@pytest.fixture(params=[False, True], ids=["original", "retry"])
-def completed_record(
-    tmp_path: Path, request: pytest.FixtureRequest
-) -> _CompletedRecord:
-    """Construct valid recorded evidence without invoking live capture."""
-    retry = request.param is True
-    if retry:
-        engine, domain, project_id, sprint_id, _story_id, task_id = _file_domain(
-            tmp_path / "retry.sqlite"
-        )
-        retry_id = _start_retry(
-            engine,
-            domain,
-            project_id=project_id,
-            sprint_id=sprint_id,
-            suffix="revision-integrity",
-        )
-        with Session(engine) as session:
-            state = session.exec(select(SprintRetryTaskState)).one()
-            state.status = TaskStatus.DONE.value
-            session.add(state)
-            session.commit()
-    else:
-        engine = _file_engine(tmp_path / "original.sqlite")
+@dataclass(frozen=True)
+class _CompletedSeed:
+    """Committed history before the test supplies its own repository identity."""
+
+    data: bytes
+    project_id: int
+    sprint_id: int
+    task_id: int
+    retry_id: int | None
+
+
+@pytest.fixture(scope="module", params=[False, True], ids=["original", "retry"])
+def completed_seed(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> _CompletedSeed:
+    """Once per execution kind, run the real workflow up to the completed Task."""
+    path = tmp_path_factory.mktemp("completed-seed") / "history.sqlite"
+    if request.param is True:
+        engine, domain, project_id, sprint_id, _story_id, task_id = _file_domain(path)
+        try:
+            retry_id = _start_retry(
+                engine,
+                domain,
+                project_id=project_id,
+                sprint_id=sprint_id,
+                suffix="revision-integrity",
+            )
+            with Session(engine) as session:
+                state = session.exec(select(SprintRetryTaskState)).one()
+                state.status = TaskStatus.DONE.value
+                session.add(state)
+                session.commit()
+            return _CompletedSeed(
+                committed_bytes(engine), project_id, sprint_id, task_id, retry_id
+            )
+        finally:
+            engine.dispose()
+    engine = _file_engine(path)
+    try:
         project_id, sprint_id, _story_id, task_id = seed_started_execution(
             engine, task_status=TaskStatus.DONE
         )
-        retry_id = None
+        return _CompletedSeed(
+            committed_bytes(engine), project_id, sprint_id, task_id, None
+        )
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def completed_engine(
+    tmp_path: Path, completed_seed: _CompletedSeed
+) -> Iterator[Engine]:
+    """Keep a separate on-disk copy for each case, including any reconnects."""
+    engine = new_file_engine(tmp_path / "evidence.sqlite", completed_seed.data)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def completed_record(
+    tmp_path: Path, completed_seed: _CompletedSeed, completed_engine: Engine
+) -> _CompletedRecord:
+    """Build the binding, evidence and fingerprints anew on a private database."""
+    project_id = completed_seed.project_id
+    sprint_id = completed_seed.sprint_id
+    task_id = completed_seed.task_id
+    retry_id = completed_seed.retry_id
+    retry = retry_id is not None
+    engine = completed_engine
     binding = RepositoryBinding(
         project_id=project_id,
         worktree_path=str(tmp_path / "repository"),
@@ -460,6 +506,27 @@ def completed_record(
         session.add(row)
         session.commit()
     return _CompletedRecord(engine, snapshot, scope, task, retry, binding_id, payload)
+
+
+def test_evidence_edits_do_not_reach_another_seed_copy(
+    tmp_path: Path, completed_seed: _CompletedSeed, completed_record: _CompletedRecord
+) -> None:
+    """Bindings added after the copy stay private across reconnects."""
+    first = completed_record.engine
+    with Session(first) as session:
+        binding = session.get_one(RepositoryBinding, completed_record.binding_id)
+        binding.branch_name = "edited"
+        session.commit()
+    first.dispose()
+    other = new_file_engine(tmp_path / "second.sqlite", completed_seed.data)
+    try:
+        with Session(other) as session:
+            assert session.get(RepositoryBinding, completed_record.binding_id) is None
+        with Session(first) as session:
+            rebound = session.get_one(RepositoryBinding, completed_record.binding_id)
+            assert rebound.branch_name == "edited"
+    finally:
+        other.dispose()
 
 
 def _rewrite_payload(
