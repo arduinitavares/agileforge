@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import subprocess  # nosec B404
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
+    from typing import IO
 
 MAX_SUMMARY_CHARACTERS = 4_000
 type CheckStageName = Literal[
@@ -69,7 +71,7 @@ CHECK_STAGES: tuple[CheckStage, ...] = (
 
 @dataclass(frozen=True, slots=True)
 class CheckCommandResult:
-    """Raw result from one fixed-argv child command."""
+    """Exit status and optional diagnostic tails from one child command."""
 
     command: tuple[str, ...]
     exit_code: int
@@ -92,6 +94,14 @@ class CheckRunner(Protocol):
         ...
 
 
+def _read_tail(stream: IO[str]) -> str:
+    """Drain even a single unbroken line while keeping only the summary."""
+    tail = ""
+    while chunk := stream.read(64 * 1024):
+        tail = (tail + chunk)[-MAX_SUMMARY_CHARACTERS:]
+    return tail
+
+
 @dataclass(frozen=True, slots=True)
 class SubprocessCheckRunner:
     """Run fixed quality commands through subprocess."""
@@ -105,20 +115,42 @@ class SubprocessCheckRunner:
         env: Mapping[str, str] | None = None,
     ) -> CheckCommandResult:
         """Run one stage, inheriting output unless capture was requested."""
-        completed = subprocess.run(  # noqa: S603  # nosec B603
-            arguments,
-            cwd=cwd,
-            env=None if env is None else dict(env),
-            check=False,
-            capture_output=capture_output,
-            text=True,
-        )
-        return CheckCommandResult(
-            command=arguments,
-            exit_code=completed.returncode,
-            stdout=completed.stdout or "",
-            stderr=completed.stderr or "",
-        )
+        environment = None if env is None else dict(env)
+        if not capture_output:
+            completed = subprocess.run(  # noqa: S603  # nosec B603
+                arguments, cwd=cwd, env=environment, check=False
+            )
+            return CheckCommandResult(command=arguments, exit_code=completed.returncode)
+
+        # Read both pipes concurrently so a full stderr pipe cannot block stdout.
+        with (
+            subprocess.Popen(  # noqa: S603  # nosec B603
+                arguments,
+                cwd=cwd,
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                errors="replace",
+            ) as child,
+            ThreadPoolExecutor(max_workers=2) as readers,
+        ):
+            if child.stdout is None or child.stderr is None:
+                message = "Missing repository check output pipes."
+                raise RuntimeError(message)
+            stdout = readers.submit(_read_tail, child.stdout)
+            stderr = readers.submit(_read_tail, child.stderr)
+            try:
+                exit_code = child.wait()
+            except BaseException:
+                child.kill()
+                raise
+            return CheckCommandResult(
+                command=arguments,
+                exit_code=exit_code,
+                stdout=stdout.result(),
+                stderr=stderr.result(),
+            )
 
 
 @dataclass(frozen=True, slots=True)

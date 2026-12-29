@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from cli.dev_checks import (
     MAX_SUMMARY_CHARACTERS,
     CheckCommandResult,
+    SubprocessCheckRunner,
     run_repository_checks,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
+
+    import pytest
 
 
 _EXPECTED_COMMANDS = (
@@ -113,3 +117,34 @@ def test_repository_checks_report_distribution_artifact_paths(tmp_path: Path) ->
     assert result.failed_stage is None
     assert [stage.command for stage in result.stages] == list(_EXPECTED_COMMANDS)
     assert result.stages[-1].artifact_paths == ("scripts/verify_distribution.py",)
+
+
+def test_check_runner_keeps_only_both_decoded_tails(tmp_path: Path) -> None:
+    """Large unbroken output on either pipe must not block the other one."""
+    code = (
+        "import sys\n"
+        "for _ in range(8):\n"
+        "    sys.stderr.buffer.write(b'x' * 131072)\n"
+        "    sys.stdout.buffer.write(b'y' * 131072)\n"
+        "sys.stdout.buffer.write('🐍'.encode() * 5000 + b'\\r\\nend')\n"
+        "sys.stderr.buffer.write(b'\\xffwarning')\n"
+        f"sys.exit({_QUALITY_FAILURE})\n"
+    )
+    result = SubprocessCheckRunner().run(
+        (sys.executable, "-c", code), cwd=tmp_path, capture_output=True
+    )
+    assert result.exit_code == _QUALITY_FAILURE
+    assert result.stdout == ("🐍" * 5000 + "\nend")[-MAX_SUMMARY_CHARACTERS:]
+    assert result.stderr == ("x" * 5000 + "\ufffdwarning")[-MAX_SUMMARY_CHARACTERS:]
+
+
+def test_uncaptured_checks_keep_inherited_output(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Plain check mode still streams to the invoking terminal."""
+    result = SubprocessCheckRunner().run(
+        (sys.executable, "-c", "print('visible')"), cwd=tmp_path, capture_output=False
+    )
+    assert result.exit_code == 0
+    assert result.stdout == result.stderr == ""
+    assert capfd.readouterr().out == "visible\n"
