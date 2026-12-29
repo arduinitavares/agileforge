@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Barrier
 from typing import TYPE_CHECKING, cast
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -30,6 +31,8 @@ from tools.db_tools import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from sqlalchemy.engine import Engine
 
 
@@ -266,28 +269,59 @@ def test_fresh_engines_preserve_constraints_and_discard_all_rows() -> None:
             )
 
 
+def test_empty_schema_matches_real_ddl_and_isolates_changes(
+    engine: Engine, empty_schema: bytes
+) -> None:
+    """Copies include all tables, constraints and indexes without test writes."""
+    with (
+        fresh_test_engine("sqlite:///:memory:") as reference,
+        reference.connect() as original,
+        engine.begin() as first,
+    ):
+        query = "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name"
+        expected = original.exec_driver_sql(query).all()
+        assert first.exec_driver_sql(query).all() == expected
+        first.exec_driver_sql("CREATE TABLE fixture_only (id INTEGER PRIMARY KEY)")
+        first.exec_driver_sql("INSERT INTO fixture_only VALUES (1)")
+    with (
+        fresh_test_engine("sqlite:///:memory:", schema=empty_schema) as other,
+        other.connect() as second,
+    ):
+        assert second.exec_driver_sql(query).all() == expected
+        assert second.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+
+
+def test_schema_refuses_file_databases(tmp_path: Path, empty_schema: bytes) -> None:
+    """Never detach or replace the contents of a file-backed test database."""
+    path = tmp_path / "fixture.sqlite3"
+    with (
+        pytest.raises(ValueError, match="in-memory"),
+        fresh_test_engine(f"sqlite:///{path}", schema=empty_schema),
+    ):
+        pass
+    assert not path.exists()
+
+
 def test_concurrent_implicit_callers_construct_one_engine(
-    monkeypatch: pytest.MonkeyPatch,
+    empty_schema: bytes,
 ) -> None:
     """Simultaneous first requests share one function-scoped database."""
+    # Count the engines handed to tests separately from the session's DDL source.
+    assert empty_schema
     callers = Barrier(4)
-    constructed: list[Engine] = []
-    create_schema = SQLModel.metadata.create_all
-
-    def count_construction(engine: Engine) -> None:
-        constructed.append(engine)
-        create_schema(engine)
 
     def get_concurrently() -> Engine:
         callers.wait(timeout=10)
         return agile_sqlmodel.get_engine()
 
-    monkeypatch.setattr(SQLModel.metadata, "create_all", count_construction)
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with (
+        patch("tests.conftest.create_engine", wraps=create_engine) as construct,
+        ThreadPoolExecutor(max_workers=4) as executor,
+    ):
         futures = [executor.submit(get_concurrently) for _ in range(4)]
         engines = [future.result(timeout=10) for future in futures]
-    assert len(constructed) == 1
-    assert all(engine is constructed[0] for engine in engines)
+    construct.assert_called_once()
+    assert all(engine is engines[0] for engine in engines)
 
 
 def test_failed_schema_setup_closes_the_owned_connection(

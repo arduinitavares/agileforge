@@ -2,6 +2,7 @@
 
 import importlib
 import os
+import sqlite3
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -94,16 +95,34 @@ def test_db_url() -> str:
     return "sqlite:///:memory:"
 
 
+@pytest.fixture(scope="session")
+def empty_schema(test_db_url: str) -> bytes | None:
+    """Capture only the committed schema, after test collection has loaded models."""
+    if test_db_url != "sqlite:///:memory:":
+        return None
+    with fresh_test_engine(test_db_url) as source, source.connect() as connection:
+        raw = connection.connection.driver_connection
+        if not isinstance(raw, sqlite3.Connection) or raw.in_transaction:
+            message = "Expected a committed SQLite schema."
+            raise ValueError(message)
+        return raw.serialize()
+
+
 @pytest.fixture
-def engine(test_db_url: str) -> Iterator[Engine]:  # pylint: disable=redefined-outer-name
+def engine(test_db_url: str, empty_schema: bytes | None) -> Iterator[Engine]:
     """Create a fresh in-memory database for each test."""
-    with fresh_test_engine(test_db_url) as test_engine:
+    with fresh_test_engine(test_db_url, schema=empty_schema) as test_engine:
         yield test_engine
 
 
 @contextmanager
-def fresh_test_engine(database_url: str) -> Iterator[Engine]:
+def fresh_test_engine(
+    database_url: str, *, schema: bytes | None = None
+) -> Iterator[Engine]:
     """Own one in-memory database, including cleanup after failed setup."""
+    if schema is not None and database_url != "sqlite:///:memory:":
+        message = "A schema image requires a fresh in-memory SQLite database."
+        raise ValueError(message)
     _engine = create_engine(
         database_url,
         echo=False,
@@ -112,7 +131,15 @@ def fresh_test_engine(database_url: str) -> Iterator[Engine]:
     )
 
     try:
-        SQLModel.metadata.create_all(_engine)
+        if schema is None:
+            SQLModel.metadata.create_all(_engine)
+        else:
+            with _engine.connect() as connection:
+                raw = connection.connection.driver_connection
+                if not isinstance(raw, sqlite3.Connection):
+                    message = "Expected a SQLite connection."
+                    raise TypeError(message)
+                raw.deserialize(schema)
         yield _engine
     finally:
         # Closing the owned in-memory pool discards its schema and rows without
