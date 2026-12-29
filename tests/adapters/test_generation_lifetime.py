@@ -14,7 +14,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from sqlmodel import Session, select
 
-from adapters.adk import provider_retry
+from adapters.adk import generation_allowance, provider_retry
 from adapters.adk.agents.product_goal import root_agent
 from adapters.adk.generation_allowance import resolve_generation_allowance
 from adapters.adk.provider_transport import OpenRouterOneSendCompletion
@@ -290,7 +290,7 @@ def test_lost_owner_cancels_real_metadata_inference_and_backoff(  # noqa: C901 -
     async def resolve(selected: str) -> GenerationAllowance:
         return await resolve_generation_allowance(selected, transport=PhaseWire())
 
-    monkeypatch.setattr(provider_retry, "resolve_generation_allowance", resolve)
+    monkeypatch.setattr(generation_allowance, "resolve_generation_allowance", resolve)
 
     class RetryClock(Clock):
         async def sleep(self, seconds: float) -> None:

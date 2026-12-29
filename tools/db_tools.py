@@ -14,11 +14,17 @@ from pydantic import BaseModel
 from sqlmodel import Session, col, select
 
 from models.core import Epic, Feature, Project, ProjectPersona, Theme
-from models.db import get_engine
 from services.vision_projection import (
     VisionLineageError,
     load_current_accepted_vision,
 )
+
+
+def _open_session() -> Session:
+    """Resolve the current engine when the tool runs."""
+    from models.db import get_engine  # noqa: PLC0415
+
+    return Session(get_engine())
 
 
 class SeedProjectPersonasInput(BaseModel):
@@ -79,7 +85,7 @@ def seed_project_personas(
 
     Call this after project creation.
     """
-    with Session(get_engine()) as session:
+    with _open_session() as session:
         project = session.get(Project, params.project_id)
         if not project:
             return {
@@ -193,7 +199,7 @@ def create_or_get_project(params: CreateOrGetProjectInput) -> CreateOrGetProject
     Returns:
         Dict with project_id and status
     """
-    with Session(get_engine()) as session:
+    with _open_session() as session:
         # Try to find existing project
         project = session.exec(
             select(Project).where(Project.name == params.project_name)
@@ -292,7 +298,7 @@ def persist_roadmap(
     Returns:
         Dict with created IDs and status
     """
-    with Session(get_engine()) as session:
+    with _open_session() as session:
         project = session.get(Project, project_id)
         if not project:
             return {
@@ -424,7 +430,7 @@ def query_project_structure(project_id: int) -> QueryProjectStructureResult:
 
     Returns the Theme -> Epic -> Feature project structure.
     """
-    with Session(get_engine()) as session:
+    with _open_session() as session:
         project = session.get(Project, project_id)
         if not project:
             return {

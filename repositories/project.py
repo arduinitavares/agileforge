@@ -18,7 +18,6 @@ from models.core import (
     UserStory,
     UserStoryDependency,
 )
-from models.db import get_engine
 from models.events import StoryCompletionLog, TaskExecutionLog, WorkflowEvent
 from models.product_definition import (
     ProductGoalArtifact,
@@ -428,6 +427,8 @@ class ProjectRepository:
     def _get_session(self) -> Session:
         if self._session is not None:
             return self._session
+        from models.db import get_engine  # noqa: PLC0415
+
         return Session(get_engine())
 
     def get_all(self) -> list[Project]:

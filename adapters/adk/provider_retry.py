@@ -27,10 +27,7 @@ from openai import APIError as OpenAIAPIError
 from openai import APIStatusError
 from pydantic import ValidationError
 
-from adapters.adk.generation_allowance import (
-    request_rejection,
-    resolve_generation_allowance,
-)
+from adapters.adk import generation_allowance
 from services.contracts.provider_retry import (
     PROVIDER_RETRY_MAX_ELAPSED_SECONDS,
     ProviderAttemptAudit,
@@ -757,7 +754,7 @@ class RetryingOpenRouterClient(LiteLLMClient):
         allowance = None
         if context.action_deadline is None:
             context.pre_try_check()
-            allowance = await resolve_generation_allowance(model)
+            allowance = await generation_allowance.resolve_generation_allowance(model)
             _apply_generation_allowance(request, allowance)
         call = _ProviderCall(
             context,
@@ -927,7 +924,7 @@ class RetryingOpenRouterClient(LiteLLMClient):
                 )
                 status = _confirmed_status(error)
                 if call.generation_allowance is not None and status in (400, 413, 422):
-                    raise request_rejection(
+                    raise generation_allowance.request_rejection(
                         call.generation_allowance,
                         status,
                         context_limit=getattr(
