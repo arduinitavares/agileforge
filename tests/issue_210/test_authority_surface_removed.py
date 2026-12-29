@@ -718,7 +718,9 @@ def _exact_not_in_nodes(
     tree: ast.Module,
     parents: dict[ast.AST, ast.AST],
 ) -> tuple[ast.Constant, ...]:
-    rules = NOT_IN_RULES.get(relative_path, {})
+    rules = NOT_IN_RULES.get(relative_path)
+    if not rules:
+        return ()
     allowed: list[ast.Constant] = []
     for node in ast.walk(tree):
         if not (
@@ -1696,13 +1698,9 @@ def _self_policy_nodes(tree: ast.Module) -> tuple[ast.expr, ...]:
 def _permitted_python_matches(
     relative_path: str,
     source: str,
+    tree: ast.Module,
+    parents: dict[ast.AST, ast.AST],
 ) -> Counter[tuple[int, str]]:
-    tree = ast.parse(source)
-    parents = {
-        child: parent
-        for parent in ast.walk(tree)
-        for child in ast.iter_child_nodes(parent)
-    }
     allowed_nodes: list[ast.expr] = list(
         _exact_not_in_nodes(relative_path, tree, parents)
     )
@@ -1719,6 +1717,14 @@ def _permitted_python_matches(
     if relative_path == SCANNER_PATH:
         allowed_nodes.extend(_self_policy_nodes(tree))
 
+    return _allowed_node_matches(source, allowed_nodes)
+
+
+def _allowed_node_matches(
+    source: str, allowed_nodes: list[ast.expr]
+) -> Counter[tuple[int, str]]:
+    if not allowed_nodes:
+        return Counter()
     source_lines = source.splitlines()
     allowed: Counter[tuple[int, str]] = Counter()
     for node in dict.fromkeys(allowed_nodes):
@@ -1752,33 +1758,32 @@ def _is_framed_historical_document(relative_path: str, source: str) -> bool:
     return relative_path in HISTORICAL_FEEDBACK_FILES
 
 
+IDENTITY_FIELDS: dict[type[ast.AST], str] = {
+    ast.Name: "id",
+    ast.ClassDef: "name",
+    ast.FunctionDef: "name",
+    ast.AsyncFunctionDef: "name",
+    ast.Attribute: "attr",
+    ast.arg: "arg",
+    ast.keyword: "arg",
+    ast.ExceptHandler: "name",
+    ast.MatchAs: "name",
+    ast.MatchStar: "name",
+    ast.TypeVar: "name",
+    ast.ParamSpec: "name",
+    ast.TypeVarTuple: "name",
+}
+
+
 def _is_python_identity(node: ast.AST, identity: str) -> bool:
-    identity_fields = (
-        (ast.Name, "id"),
-        (ast.ClassDef, "name"),
-        (ast.FunctionDef, "name"),
-        (ast.AsyncFunctionDef, "name"),
-        (ast.Attribute, "attr"),
-        (ast.arg, "arg"),
-        (ast.keyword, "arg"),
-        (ast.ExceptHandler, "name"),
-        (ast.MatchAs, "name"),
-        (ast.MatchStar, "name"),
-        (ast.TypeVar, "name"),
-        (ast.ParamSpec, "name"),
-        (ast.TypeVarTuple, "name"),
-    )
-    field_identity = False
-    for node_type, field in identity_fields:
-        if isinstance(node, node_type):
-            field_identity = getattr(node, field) == identity
-            break
+    field = IDENTITY_FIELDS.get(type(node))
+    if field is not None:
+        return getattr(node, field) == identity
     return any(
         (
             isinstance(node, ast.ImportFrom)
             and identity in (node.module or "").split("."),
             isinstance(node, ast.MatchClass) and identity in node.kwd_attrs,
-            field_identity,
             isinstance(node, ast.alias)
             and (identity in node.name.split(".") or node.asname == identity),
             isinstance(node, (ast.Global, ast.Nonlocal)) and identity in node.names,
@@ -1789,12 +1794,8 @@ def _is_python_identity(node: ast.AST, identity: str) -> bool:
 
 def _typing_binding_table(
     tree: ast.Module,
+    parents: dict[ast.AST, ast.AST],
 ) -> tuple[frozenset[str], dict[str, str]]:
-    parents = {
-        child: parent
-        for parent in ast.walk(tree)
-        for child in ast.iter_child_nodes(parent)
-    }
     return _finite_module_binding_table(
         tree,
         parents,
@@ -1936,11 +1937,12 @@ def _forward_ref_identity_nodes(
     return tuple(identity_nodes)
 
 
-def _python_identity_findings(source: str) -> tuple[tuple[int, str], ...]:
+def _python_identity_findings(
+    tree: ast.Module, parents: dict[ast.AST, ast.AST]
+) -> tuple[tuple[int, str], ...]:
     """Reject the retired Python identity without policing human prose."""
     identity = "In" + "variant"
-    tree = ast.parse(source)
-    module_aliases, bindings = _typing_binding_table(tree)
+    module_aliases, bindings = _typing_binding_table(tree, parents)
     identity_nodes = {
         node for node in ast.walk(tree) if _is_python_identity(node, identity)
     }
@@ -1965,23 +1967,37 @@ def _python_identity_findings(source: str) -> tuple[tuple[int, str], ...]:
     return tuple(sorted(findings))
 
 
+def _python_findings(
+    relative_path: str,
+    source: str,
+    *,
+    historical: bool,
+) -> tuple[list[tuple[int, str]], Counter[tuple[int, str]]]:
+    findings: list[tuple[int, str]] = []
+    if not relative_path.endswith(".py"):
+        return findings, Counter()
+    tree = ast.parse(source)
+    parents = {
+        child: parent
+        for parent in ast.walk(tree)
+        for child in ast.iter_child_nodes(parent)
+    }
+    permitted = _permitted_python_matches(relative_path, source, tree, parents)
+    if relative_path == FRESH_SCHEMA_PATH and not _fresh_schema_proof_contract_is_exact(
+        tree
+    ):
+        findings.append((1, "fresh-schema proof contract"))
+    if not historical:
+        findings.extend(_python_identity_findings(tree, parents))
+    return findings, permitted
+
+
 def _source_findings(
     relative_path: str,
     source: str,
 ) -> tuple[tuple[tuple[int, str], ...], Counter[tuple[int, str]]]:
-    permitted = (
-        _permitted_python_matches(relative_path, source)
-        if relative_path.endswith(".py")
-        else Counter()
-    )
     historical = _is_framed_historical_document(relative_path, source)
-    findings: list[tuple[int, str]] = []
-    if relative_path == FRESH_SCHEMA_PATH and not (
-        _fresh_schema_proof_contract_is_exact(ast.parse(source))
-    ):
-        findings.append((1, "fresh-schema proof contract"))
-    if relative_path.endswith(".py") and not historical:
-        findings.extend(_python_identity_findings(source))
+    findings, permitted = _python_findings(relative_path, source, historical=historical)
     if (
         not historical
         and relative_path not in LEGACY_FIXTURE_REFERENCE_PATHS
@@ -3065,7 +3081,8 @@ def test_live_inventory_scans_supported_shell_script_suffixes(
 def test_live_product_surface_has_no_retired_tokens_or_paths() -> None:
     """Reject retired tokens and paths outside the closed structural allowlist."""
     findings: list[tuple[str, int, str]] = []
-    for path in _iter_live_text_files():
+    live_files = _iter_live_text_files()
+    for path in live_files:
         relative_path = _relative(path)
         if relative_path in OPAQUE_HASHES:
             continue
@@ -3081,7 +3098,7 @@ def test_live_product_surface_has_no_retired_tokens_or_paths() -> None:
 
     path_findings = sorted(
         relative_path
-        for relative_path in (_relative(path) for path in _iter_live_text_files())
+        for relative_path in (_relative(path) for path in live_files)
         if RETIRED_PATH_COMPONENT.search(relative_path)
         and relative_path not in OPAQUE_HASHES
         and relative_path != SCANNER_PATH
