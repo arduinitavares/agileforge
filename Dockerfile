@@ -70,7 +70,9 @@ USER 10001:10001
 
 FROM runtime-base AS wheel-builder
 WORKDIR /build
-COPY pyproject.toml uv.lock README.md agile_sqlmodel.py api.py /build/
+COPY pyproject.toml uv.lock /build/
+RUN uv sync --locked --no-dev --no-install-project --no-editable
+COPY README.md agile_sqlmodel.py api.py /build/
 COPY containers /build/containers
 COPY adapters /build/adapters
 COPY cli /build/cli
@@ -84,8 +86,7 @@ COPY services /build/services
 COPY tools /build/tools
 COPY utils /build/utils
 COPY workflow /build/workflow
-RUN uv sync --locked --no-install-project --no-editable \
-    && uv build --wheel --out-dir /wheels \
+RUN uv build --wheel --out-dir /wheels \
     && uv pip install --python /build/.venv/bin/python --no-deps /wheels/*.whl
 
 FROM runtime-base AS production

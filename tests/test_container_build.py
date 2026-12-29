@@ -106,3 +106,16 @@ def test_project_resources_are_selectable_without_issue_specific_defaults() -> N
         "production_state_volume": "review-17-production-state",
         "workspace_volume": "review-17-workspace",
     }
+
+
+def test_production_dependencies_are_independent_of_application_sources() -> None:
+    """A source-only edit can reuse the locked runtime dependency layer."""
+    recipe = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
+    builder = recipe.split("FROM runtime-base AS wheel-builder")[1].split(
+        "FROM runtime-base AS production"
+    )[0]
+    inputs, build = builder.split("RUN uv sync --locked --no-dev --no-install-project")
+    assert [line for line in inputs.splitlines() if line.startswith("COPY ")] == [
+        "COPY pyproject.toml uv.lock /build/"
+    ]
+    assert build.index("COPY containers") < build.index("RUN uv build --wheel")
