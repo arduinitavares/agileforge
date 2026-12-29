@@ -272,9 +272,7 @@ def test_fresh_engines_preserve_constraints_and_discard_all_rows() -> None:
 def test_empty_schema_matches_real_ddl_and_isolates_changes(
     engine: Engine, empty_schema: bytes | None
 ) -> None:
-    """Copies include all tables, constraints and indexes without test writes."""
-    if empty_schema is None:
-        pytest.skip("SQLite schema images unavailable")
+    """Both creation paths include all tables and indexes without prior writes."""
     with (
         fresh_test_engine("sqlite:///:memory:") as reference,
         reference.connect() as original,
