@@ -98,7 +98,16 @@ def test_db_url() -> str:
 @pytest.fixture(scope="session")
 def empty_schema(test_db_url: str) -> bytes | None:
     """Capture only the committed schema, after test collection has loaded models."""
-    if test_db_url != "sqlite:///:memory:":
+    return build_schema_image(test_db_url)
+
+
+def build_schema_image(test_db_url: str) -> bytes | None:
+    """Fall back to normal DDL when SQLite lacks either optional image API."""
+    if (
+        test_db_url != "sqlite:///:memory:"
+        or not hasattr(sqlite3.Connection, "serialize")
+        or not hasattr(sqlite3.Connection, "deserialize")
+    ):
         return None
     with fresh_test_engine(test_db_url) as source, source.connect() as connection:
         raw = connection.connection.driver_connection

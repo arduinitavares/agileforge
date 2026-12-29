@@ -19,7 +19,7 @@ from agile_sqlmodel import Project
 from models import db
 from models.core import Epic, Feature, Theme
 from models.product_definition import VisionInterviewTurn
-from tests.conftest import fresh_test_engine
+from tests.conftest import build_schema_image, fresh_test_engine
 from tests.vision_lineage_fixtures import seed_accepted_vision
 from tools.db_tools import (
     CreateOrGetProjectInput,
@@ -270,9 +270,11 @@ def test_fresh_engines_preserve_constraints_and_discard_all_rows() -> None:
 
 
 def test_empty_schema_matches_real_ddl_and_isolates_changes(
-    engine: Engine, empty_schema: bytes
+    engine: Engine, empty_schema: bytes | None
 ) -> None:
     """Copies include all tables, constraints and indexes without test writes."""
+    if empty_schema is None:
+        pytest.skip("SQLite schema images unavailable")
     with (
         fresh_test_engine("sqlite:///:memory:") as reference,
         reference.connect() as original,
@@ -291,23 +293,34 @@ def test_empty_schema_matches_real_ddl_and_isolates_changes(
         assert second.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
 
 
-def test_schema_refuses_file_databases(tmp_path: Path, empty_schema: bytes) -> None:
+def test_schema_refuses_file_databases(tmp_path: Path) -> None:
     """Never detach or replace the contents of a file-backed test database."""
     path = tmp_path / "fixture.sqlite3"
     with (
         pytest.raises(ValueError, match="in-memory"),
-        fresh_test_engine(f"sqlite:///{path}", schema=empty_schema),
+        fresh_test_engine(f"sqlite:///{path}", schema=b"unused"),
     ):
         pass
     assert not path.exists()
 
 
-def test_concurrent_implicit_callers_construct_one_engine(
-    empty_schema: bytes,
-) -> None:
+def test_sqlite_without_image_support_uses_real_schema(test_db_url: str) -> None:
+    """A missing SQLite image API must leave ordinary database tests usable."""
+    with patch("tests.conftest.sqlite3.Connection", object):
+        image = build_schema_image(test_db_url)
+    assert image is None
+    with (
+        fresh_test_engine(test_db_url, schema=image) as database,
+        database.connect() as c,
+    ):
+        assert c.exec_driver_sql("SELECT count(*) FROM projects").scalar_one() == 0
+        assert c.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+
+
+@pytest.mark.usefixtures("empty_schema")
+def test_concurrent_implicit_callers_construct_one_engine() -> None:
     """Simultaneous first requests share one function-scoped database."""
     # Count the engines handed to tests separately from the session's DDL source.
-    assert empty_schema
     callers = Barrier(4)
 
     def get_concurrently() -> Engine:
